@@ -20,7 +20,30 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::cli::{extract_log_id, CliError, CliRunner};
+use crate::cli::{extract_log_id, CliCommandOutput, CliError, CliRunner};
+
+const STATUS_BUSINESS_STATUSES: &[&str] = &[
+    "valid",
+    "expired",
+    "credentials_missing",
+    "logged_in",
+    "logged_out",
+    "authenticated",
+    "active",
+    "pending",
+    "success",
+];
+const LOGIN_BUSINESS_STATUSES: &[&str] = &["success", "authenticated", "pending"];
+const COMPLETE_BUSINESS_STATUSES: &[&str] = &[
+    "pending",
+    "success",
+    "authenticated",
+    "logged_in",
+    "active",
+    "valid",
+    "expired",
+    "failed",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthStatusSummary {
@@ -117,6 +140,7 @@ impl AuthManager {
     /// Run `auth status` and return sanitized non-secret fields only.
     pub async fn status(&self) -> Result<AuthStatusSummary, CliError> {
         let out = self.runner.run_json(["auth", "status"]).await?;
+        ensure_auth_cli_ok(&out, STATUS_BUSINESS_STATUSES)?;
         let json = out.json.unwrap_or(Value::Null);
         Ok(parse_auth_status(&json, out.log_id, out.stderr_warnings))
     }
@@ -129,6 +153,7 @@ impl AuthManager {
         self.stop_active_session().await;
 
         let out = self.runner.run_json(["auth", "login", "--begin"]).await?;
+        ensure_auth_cli_ok(&out, LOGIN_BUSINESS_STATUSES)?;
         let json = out.json.unwrap_or(Value::Null);
         let status_str = json_str(&json, "status")
             .unwrap_or_else(|| "unknown".to_string())
@@ -152,6 +177,7 @@ impl AuthManager {
         if status_str != "pending" {
             let err_msg = json_str(&json, "err_msg")
                 .or_else(|| json_str(&json, "message"))
+                .or_else(|| json.pointer("/error/message").and_then(non_empty_str))
                 .unwrap_or_else(|| format!("unexpected auth login --begin status '{status_str}'"));
             return Err(CliError::ExecutionFailed(err_msg));
         }
@@ -254,6 +280,7 @@ impl AuthManager {
                 .runner
                 .run_json(["auth", "login", "--complete"])
                 .await?;
+            ensure_auth_cli_ok(&out, COMPLETE_BUSINESS_STATUSES)?;
             let json = out.json.unwrap_or(Value::Null);
             parse_complete_status(&json, out.log_id, out.stderr_warnings)
         };
@@ -268,15 +295,13 @@ impl AuthManager {
     pub async fn logout(&self) -> Result<Value, CliError> {
         self.stop_active_session().await;
         let out = self.runner.run_json(["auth", "logout"]).await?;
-        let status = out
-            .json
-            .as_ref()
-            .and_then(|j| json_str(j, "status"))
-            .unwrap_or_else(|| "logged_out".to_string());
+        ensure_auth_cli_ok(&out, &[])?;
+        let json = out.json.unwrap_or(Value::Null);
+        let status = json_str(&json, "status").unwrap_or_else(|| "logged_out".to_string());
         Ok(serde_json::json!({
             "status": status,
             "authenticated": false,
-            "log_id": out.log_id,
+            "log_id": out.log_id.or_else(|| extract_log_id(&json)),
             "stderr_warnings": out.stderr_warnings,
         }))
     }
@@ -327,39 +352,210 @@ impl AuthManager {
                 };
 
                 match poll_result {
-                    Ok(out) => {
-                        let json = out.json.unwrap_or(Value::Null);
-                        let summary = parse_complete_status(&json, out.log_id, out.stderr_warnings);
-                        if summary.authenticated {
-                            {
-                                let mut st = state.status.write().await;
-                                st.status = "success".to_string();
-                                st.authenticated = true;
-                                st.message = "授权成功，页面即将关闭".to_string();
-                                st.log_id = summary.log_id.clone();
+                    Ok(out) => match ensure_auth_cli_ok(&out, COMPLETE_BUSINESS_STATUSES) {
+                        Ok(()) => {
+                            let json = out.json.unwrap_or(Value::Null);
+                            let summary =
+                                parse_complete_status(&json, out.log_id, out.stderr_warnings);
+                            if summary.authenticated {
+                                {
+                                    let mut st = state.status.write().await;
+                                    st.status = "success".to_string();
+                                    st.authenticated = true;
+                                    st.message = "授权成功，页面即将关闭".to_string();
+                                    st.log_id = summary.log_id.clone();
+                                }
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                                cancel.cancel();
+                                break;
+                            } else if summary.status == "expired" || summary.status == "failed" {
+                                {
+                                    let mut st = state.status.write().await;
+                                    st.status = summary.status.clone();
+                                    st.authenticated = false;
+                                    st.message = format!("授权结束: {}", summary.status);
+                                    st.log_id = summary.log_id.clone();
+                                }
+                                cancel.cancel();
+                                break;
                             }
-                            tokio::time::sleep(Duration::from_millis(150)).await;
-                            cancel.cancel();
-                            break;
-                        } else if summary.status == "expired" || summary.status == "failed" {
-                            {
-                                let mut st = state.status.write().await;
-                                st.status = summary.status.clone();
-                                st.authenticated = false;
-                                st.message = format!("授权结束: {}", summary.status);
-                                st.log_id = summary.log_id.clone();
+                        }
+                        Err(CliError::NonZeroExit {
+                            message, log_id, ..
+                        }) => {
+                            if is_retryable_cli_error(out.json.as_ref()) {
+                                tracing::debug!(
+                                    error = %message,
+                                    "background auth poll retryable error"
+                                );
+                                continue;
                             }
-                            cancel.cancel();
+                            fail_ephemeral_status(
+                                &state,
+                                &cancel,
+                                format!("授权失败: {message}"),
+                                log_id,
+                            )
+                            .await;
                             break;
                         }
+                        Err(err) => {
+                            fail_ephemeral_status(
+                                &state,
+                                &cancel,
+                                format!("授权失败: {err}"),
+                                None,
+                            )
+                            .await;
+                            break;
+                        }
+                    },
+                    Err(CliError::Timeout { .. }) => {
+                        tracing::debug!("background auth poll transient timeout");
+                    }
+                    Err(CliError::NonZeroExit {
+                        message, log_id, ..
+                    }) => {
+                        fail_ephemeral_status(
+                            &state,
+                            &cancel,
+                            format!("授权失败: {message}"),
+                            log_id,
+                        )
+                        .await;
+                        break;
                     }
                     Err(err) => {
-                        tracing::debug!(error = %err, "background auth poll transient error");
+                        fail_ephemeral_status(&state, &cancel, format!("授权失败: {err}"), None)
+                            .await;
+                        break;
                     }
                 }
             }
         })
     }
+}
+
+async fn fail_ephemeral_status(
+    state: &EphemeralQrServerState,
+    cancel: &CancellationToken,
+    message: String,
+    log_id: Option<String>,
+) {
+    {
+        let mut st = state.status.write().await;
+        st.status = "failed".to_string();
+        st.authenticated = false;
+        st.message = message;
+        st.log_id = log_id;
+    }
+    cancel.cancel();
+}
+
+fn value_to_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn non_empty_str(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_nonzero_err_no(json: &Value) -> Option<i64> {
+    ["/data/err_no", "/err_no"]
+        .into_iter()
+        .find_map(|ptr| json.pointer(ptr).and_then(value_to_i64).filter(|n| *n != 0))
+}
+
+fn has_error_field(json: &Value) -> bool {
+    match json.get("error") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn has_valid_business_status(json: &Value, valid_statuses: &[&str]) -> bool {
+    let candidate = non_empty_json_str(json, "credential_status")
+        .or_else(|| non_empty_json_str(json, "status"));
+    candidate.is_some_and(|s| {
+        let lower = s.to_ascii_lowercase();
+        valid_statuses.iter().any(|allowed| *allowed == lower)
+    })
+}
+
+fn is_retryable_cli_error(json: Option<&Value>) -> bool {
+    json.and_then(|j| j.pointer("/error/retryable"))
+        .and_then(|v| v.as_bool())
+        == Some(true)
+}
+
+fn ensure_auth_cli_ok(
+    out: &CliCommandOutput,
+    valid_nonzero_statuses: &[&str],
+) -> Result<(), CliError> {
+    let json = out.json.as_ref().unwrap_or(&Value::Null);
+    let log_id = out.log_id.clone().or_else(|| extract_log_id(json));
+    let exit_code = if out.exit_code != 0 { out.exit_code } else { 1 };
+
+    let ok_false = json.get("ok").and_then(|v| v.as_bool()) == Some(false);
+    let err_no = extract_nonzero_err_no(json);
+    let error_code = json.pointer("/error/code").and_then(non_empty_str);
+    let error_message = json.pointer("/error/message").and_then(non_empty_str);
+    let has_error = error_code.is_some() || error_message.is_some() || has_error_field(json);
+    let missing_valid_status =
+        out.exit_code != 0 && !has_valid_business_status(json, valid_nonzero_statuses);
+
+    if !ok_false && err_no.is_none() && !has_error && !missing_valid_status {
+        return Ok(());
+    }
+
+    let msg = error_message.or_else(|| {
+        ["/data/err_msg", "/err_msg", "/message", "/error"]
+            .into_iter()
+            .find_map(|ptr| json.pointer(ptr).and_then(non_empty_str))
+    });
+
+    let mut prefixes = Vec::new();
+    if let Some(code) = error_code {
+        prefixes.push(code);
+    }
+    if let Some(n) = err_no {
+        prefixes.push(format!("err_no={n}"));
+    }
+
+    let message = match (prefixes.is_empty(), msg) {
+        (false, Some(m)) => format!("{}: {m}", prefixes.join(", ")),
+        (false, None) => prefixes.join(", "),
+        (true, Some(m)) => m,
+        (true, None) if ok_false => "CLI returned ok=false".to_string(),
+        (true, None) if has_error => "CLI returned an error".to_string(),
+        (true, None) => format!("CLI exited with code {}", out.exit_code),
+    };
+
+    Err(CliError::NonZeroExit {
+        exit_code,
+        message,
+        log_id,
+    })
+}
+
+fn html_escape(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#x27;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
 }
 
 async fn qr_page_handler(
@@ -370,7 +566,8 @@ async fn qr_page_handler(
         return StatusCode::NOT_FOUND.into_response();
     }
     let st = state.status.read().await;
-    let expires = st.expires_at.as_deref().unwrap_or("");
+    let status = html_escape(&st.status);
+    let expires = html_escape(st.expires_at.as_deref().unwrap_or(""));
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="zh-CN">
@@ -406,7 +603,7 @@ setInterval(async () => {{
 </script>
 </body>
 </html>"#,
-        status = st.status,
+        status = status,
         nonce = state.nonce,
         expires = expires,
         guide = OFFICIAL_CLI_GUIDE_URL
@@ -772,5 +969,173 @@ mod tests {
         assert_eq!(completed_live.status, "valid");
         assert_eq!(completed_live.credential_status.as_deref(), Some("valid"));
         assert_eq!(completed_live.requested_scopes_count, Some(1));
+    }
+
+    fn write_json_exit_script(
+        dir: &std::path::Path,
+        name: &str,
+        payload: &str,
+        exit_code: i32,
+    ) -> PathBuf {
+        let payload_path = dir.join(format!("{name}.json"));
+        std::fs::write(&payload_path, payload.as_bytes()).unwrap();
+
+        #[cfg(windows)]
+        {
+            let script = dir.join(format!("{name}.cmd"));
+            let content = format!(
+                "@echo off\r\ntype \"{}\"\r\nexit /b {exit_code}\r\n",
+                payload_path.display()
+            );
+            std::fs::write(&script, content).unwrap();
+            script
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join(format!("{name}.sh"));
+            let content = format!(
+                "#!/bin/sh\ncat \"{}\"\nexit {exit_code}\n",
+                payload_path.display()
+            );
+            std::fs::write(&script, content).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_methods_surface_live_1_0_12_ok_false_and_nonzero_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let error_payload = r#"{"ok":false,"data":{"err_no":28001050,"err_msg":"auth endpoint failed","log_id":"log_auth_err_1"},"error":{"code":"AUTH_FAILED","message":"auth endpoint failed","retryable":false,"http_status":401,"log_id":"log_auth_err_1"},"meta":{"schema_version":"1"}}"#;
+        let script = write_json_exit_script(dir.path(), "auth_err", error_payload, 1);
+        let runner = Arc::new(
+            CliRunner::new(
+                script,
+                "test",
+                None,
+                dir.path(),
+                Duration::from_millis(5000),
+            )
+            .unwrap(),
+        );
+        let manager = AuthManager::new(runner, true);
+
+        for res in [
+            manager.status().await.map(|_| ()),
+            manager.login().await.map(|_| ()),
+            manager.complete().await.map(|_| ()),
+            manager.logout().await.map(|_| ()),
+        ] {
+            match res.unwrap_err() {
+                CliError::NonZeroExit {
+                    exit_code,
+                    message,
+                    log_id,
+                } => {
+                    assert_eq!(exit_code, 1);
+                    assert!(message.contains("AUTH_FAILED"));
+                    assert!(message.contains("auth endpoint failed"));
+                    assert_eq!(log_id.as_deref(), Some("log_auth_err_1"));
+                }
+                other => panic!("expected NonZeroExit, got {other:?}"),
+            }
+        }
+
+        // Non-zero exit without a valid business status (even without ok=false) must fail too.
+        let invalid_status_payload = r#"{"data":{"status":"corrupt_state"}}"#;
+        let script2 =
+            write_json_exit_script(dir.path(), "invalid_status", invalid_status_payload, 1);
+        let runner2 = Arc::new(
+            CliRunner::new(
+                script2,
+                "test",
+                None,
+                dir.path(),
+                Duration::from_millis(5000),
+            )
+            .unwrap(),
+        );
+        let manager2 = AuthManager::new(runner2, true);
+        assert!(matches!(
+            manager2.status().await.unwrap_err(),
+            CliError::NonZeroExit { exit_code: 1, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn spawn_poller_stops_cleanly_and_records_error_on_fatal_ok_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let error_payload = r#"{"ok":false,"error":{"code":"SESSION_INVALID","message":"qr session expired on server","retryable":false,"log_id":"log_poll_fatal_1"}}"#;
+        let script = write_json_exit_script(dir.path(), "poll_fatal", error_payload, 1);
+        let runner = Arc::new(
+            CliRunner::new(
+                script,
+                "test",
+                None,
+                dir.path(),
+                Duration::from_millis(5000),
+            )
+            .unwrap(),
+        );
+        let manager = AuthManager::new(runner, true);
+
+        let state = Arc::new(EphemeralQrServerState {
+            nonce: "testnonce".to_string(),
+            png_bytes: Vec::new(),
+            status: RwLock::new(EphemeralStatusPayload {
+                status: "pending".to_string(),
+                authenticated: false,
+                expires_at: None,
+                message: "waiting".to_string(),
+                log_id: None,
+            }),
+        });
+        let cancel = CancellationToken::new();
+        let handle = manager.spawn_poller(state.clone(), cancel.clone(), 0.15, None);
+
+        tokio::time::timeout(Duration::from_secs(3), handle)
+            .await
+            .expect("poller should terminate promptly on fatal error")
+            .unwrap();
+        assert!(cancel.is_cancelled());
+
+        let st = state.status.read().await;
+        assert_eq!(st.status, "failed");
+        assert!(!st.authenticated);
+        assert!(st.message.contains("SESSION_INVALID"));
+        assert!(st.message.contains("qr session expired on server"));
+        assert_eq!(st.log_id.as_deref(), Some("log_poll_fatal_1"));
+    }
+
+    #[tokio::test]
+    async fn qr_page_handler_escapes_html_in_status_and_expires_at() {
+        assert_eq!(
+            html_escape(r#"<script>alert("x&'y")</script>"#),
+            "&lt;script&gt;alert(&quot;x&amp;&#x27;y&quot;)&lt;/script&gt;"
+        );
+
+        let state = Arc::new(EphemeralQrServerState {
+            nonce: "nonce123".to_string(),
+            png_bytes: Vec::new(),
+            status: RwLock::new(EphemeralStatusPayload {
+                status: r#"<script>bad"&'</script>"#.to_string(),
+                authenticated: false,
+                expires_at: Some(r#"<img src=x onerror="alert(1)">"#.to_string()),
+                message: "ok".to_string(),
+                log_id: None,
+            }),
+        });
+
+        let resp = qr_page_handler(AxumPath("nonce123".to_string()), State(state)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!body.contains("<script>bad"));
+        assert!(!body.contains("<img src=x"));
+        assert!(body.contains("&lt;script&gt;bad&quot;&amp;&#x27;&lt;/script&gt;"));
+        assert!(body.contains("&lt;img src=x onerror=&quot;alert(1)&quot;&gt;"));
     }
 }

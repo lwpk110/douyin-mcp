@@ -9,9 +9,12 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::cli::{CliError, CliRunner};
+use crate::cli::{extract_log_id, CliCommandOutput, CliError, CliRunner};
 
 const DEFAULT_CONFIRM_TTL: Duration = Duration::from_secs(300);
+
+/// Explicit allowlist of supported `douyin-open-cli` write subcommands.
+pub const ALLOWED_WRITE_COMMANDS: &[&[&str]] = &[&["publish", "create"]];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -65,6 +68,43 @@ pub enum WriteGuardError {
 
     #[error("write preview failed: {0}")]
     PreviewFailed(String),
+
+    #[error("invalid write command: {0}")]
+    InvalidCommand(String),
+}
+
+/// Validate write command tokens against `ALLOWED_WRITE_COMMANDS`, rejecting
+/// empty tokens, whitespace, and any flag-like `-` prefix injection.
+pub fn validate_write_command(command_parts: &[&str]) -> Result<(), WriteGuardError> {
+    if command_parts.is_empty() {
+        return Err(WriteGuardError::InvalidCommand(
+            "command must not be empty".to_string(),
+        ));
+    }
+    for part in command_parts {
+        if part.is_empty() {
+            return Err(WriteGuardError::InvalidCommand(
+                "command tokens must not be empty".to_string(),
+            ));
+        }
+        if part.chars().any(char::is_whitespace) {
+            return Err(WriteGuardError::InvalidCommand(format!(
+                "command token '{part}' must not contain whitespace"
+            )));
+        }
+        if part.starts_with('-') {
+            return Err(WriteGuardError::InvalidCommand(format!(
+                "flag-like token '{part}' is not permitted in command"
+            )));
+        }
+    }
+    if !ALLOWED_WRITE_COMMANDS.contains(&command_parts) {
+        return Err(WriteGuardError::InvalidCommand(format!(
+            "unsupported write subcommand '{}'; allowed: publish create",
+            command_parts.join(" ")
+        )));
+    }
+    Ok(())
 }
 
 /// Two-phase write safety guard implementing `--dry-run` preview tokens,
@@ -108,6 +148,7 @@ impl WriteGuard {
         if self.read_only {
             return Err(WriteGuardError::ReadOnlyMode);
         }
+        validate_write_command(command_parts)?;
 
         let arg_hash = compute_arg_hash(self.runner.profile(), command_parts, payload);
 
@@ -120,6 +161,30 @@ impl WriteGuard {
                     .run_json_with_data_file(&args, payload)
                     .await
                     .map_err(|e| WriteGuardError::PreviewFailed(e.to_string()))?;
+
+                let log_id = out
+                    .log_id
+                    .clone()
+                    .or_else(|| out.json.as_ref().and_then(extract_log_id));
+                if let Some(code) = out.json.as_ref().and_then(extract_uncertain_code) {
+                    let suffix = log_id
+                        .as_deref()
+                        .map(|id| format!(" (log_id={id})"))
+                        .unwrap_or_default();
+                    return Err(WriteGuardError::PreviewFailed(format!(
+                        "dry-run returned uncertain outcome '{code}'{suffix}"
+                    )));
+                }
+                if let Some(err_detail) = detect_cli_error(&out) {
+                    let suffix = log_id
+                        .as_deref()
+                        .map(|id| format!(" (log_id={id})"))
+                        .unwrap_or_default();
+                    return Err(WriteGuardError::PreviewFailed(format!(
+                        "{}{suffix}",
+                        err_detail.summary
+                    )));
+                }
 
                 let token = format!("wct_{}", Uuid::new_v4().simple());
                 {
@@ -142,7 +207,7 @@ impl WriteGuard {
                     expires_in_seconds: Some(self.ttl.as_secs()),
                     arg_hash: Some(arg_hash),
                     result: out.json,
-                    log_id: out.log_id,
+                    log_id,
                     read_back_suggestion: None,
                     message: Some(
                         "Dry-run preview succeeded. Pass confirm_token with mode='execute' and identical arguments within 5 minutes to execute once."
@@ -176,19 +241,53 @@ impl WriteGuard {
                 args.push("--yes");
                 match self.runner.run_json_with_data_file(&args, payload).await {
                     Ok(out) => {
-                        let code_str = out
-                            .json
-                            .as_ref()
-                            .and_then(|j| j.get("code").or_else(|| j.get("status")))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_ascii_uppercase();
-                        if is_uncertain_outcome_code(&code_str) {
+                        let log_id = out
+                            .log_id
+                            .clone()
+                            .or_else(|| out.json.as_ref().and_then(extract_log_id));
+                        if let Some(code) = out.json.as_ref().and_then(extract_uncertain_code) {
                             return Ok(uncertain_outcome_response(
-                                code_str,
-                                out.log_id,
+                                &code,
+                                Some(arg_hash),
+                                log_id,
                                 out.json,
                             ));
+                        }
+                        if let Some(err_detail) = detect_cli_error(&out) {
+                            let mut result_obj = serde_json::Map::new();
+                            result_obj
+                                .insert("exit_code".to_string(), serde_json::json!(out.exit_code));
+                            if let Some(code) = err_detail.code {
+                                result_obj.insert("code".to_string(), Value::String(code));
+                            }
+                            if let Some(err_no) = err_detail.err_no {
+                                result_obj
+                                    .insert("err_no".to_string(), serde_json::json!(err_no));
+                            }
+                            result_obj.insert(
+                                "error".to_string(),
+                                Value::String(err_detail.summary.clone()),
+                            );
+                            if let Some(raw) = out.json {
+                                result_obj.insert("raw".to_string(), raw);
+                            }
+                            return Ok(WriteGuardOutcome {
+                                status: "failed".to_string(),
+                                executed: false,
+                                confirm_token: None,
+                                expires_in_seconds: None,
+                                arg_hash: Some(arg_hash),
+                                result: Some(Value::Object(result_obj)),
+                                log_id,
+                                read_back_suggestion: Some(
+                                    "Inspect the CLI error and run douyin_video_list to confirm current account state."
+                                        .to_string(),
+                                ),
+                                message: Some(format!(
+                                    "Write command failed ({}); not retried automatically.",
+                                    err_detail.summary
+                                )),
+                            });
                         }
                         Ok(WriteGuardOutcome {
                             status: "executed".to_string(),
@@ -197,13 +296,13 @@ impl WriteGuard {
                             expires_in_seconds: None,
                             arg_hash: Some(arg_hash),
                             result: out.json,
-                            log_id: out.log_id,
+                            log_id,
                             read_back_suggestion: None,
                             message: Some("Write command executed once with --yes.".to_string()),
                         })
                     }
                     Err(CliError::Timeout { command, timeout_ms }) => Ok(WriteGuardOutcome {
-                        status: "WRITE_OUTCOME_UNKNOWN".to_string(),
+                        status: "unknown".to_string(),
                         executed: false,
                         confirm_token: None,
                         expires_in_seconds: None,
@@ -226,7 +325,8 @@ impl WriteGuard {
                         let upper = message.to_ascii_uppercase();
                         if is_uncertain_outcome_code(&upper) {
                             return Ok(uncertain_outcome_response(
-                                "WRITE_OUTCOME_UNKNOWN".to_string(),
+                                "WRITE_OUTCOME_UNKNOWN",
+                                Some(arg_hash),
                                 log_id,
                                 Some(serde_json::json!({ "exit_code": exit_code, "message": message })),
                             ));
@@ -250,7 +350,8 @@ impl WriteGuard {
                         })
                     }
                     Err(other) => Ok(uncertain_outcome_response(
-                        "WRITE_OUTCOME_UNKNOWN".to_string(),
+                        "WRITE_OUTCOME_UNKNOWN",
+                        Some(arg_hash),
                         None,
                         Some(serde_json::json!({ "error": other.to_string() })),
                     )),
@@ -261,26 +362,26 @@ impl WriteGuard {
 }
 
 fn uncertain_outcome_response(
-    status: String,
+    code: &str,
+    arg_hash: Option<String>,
     log_id: Option<String>,
     result: Option<Value>,
 ) -> WriteGuardOutcome {
     WriteGuardOutcome {
-        status,
+        status: "unknown".to_string(),
         executed: false,
         confirm_token: None,
         expires_in_seconds: None,
-        arg_hash: None,
+        arg_hash,
         result,
         log_id,
         read_back_suggestion: Some(
             "Write outcome is uncertain. Read back state with douyin_video_list (or douyin_status) before taking further write action."
                 .to_string(),
         ),
-        message: Some(
-            "Execution outcome uncertain (REQUEST_TIMEOUT / REQUEST_CANCELED / WRITE_OUTCOME_UNKNOWN); auto-retry is strictly disabled."
-                .to_string(),
-        ),
+        message: Some(format!(
+            "Execution outcome uncertain ({code}); auto-retry is strictly disabled."
+        )),
     }
 }
 
@@ -288,6 +389,99 @@ fn is_uncertain_outcome_code(s: &str) -> bool {
     s.contains("REQUEST_TIMEOUT")
         || s.contains("REQUEST_CANCELED")
         || s.contains("WRITE_OUTCOME_UNKNOWN")
+}
+
+struct CliErrorDetail {
+    code: Option<String>,
+    err_no: Option<i64>,
+    summary: String,
+}
+
+fn value_to_i64(v: &Value) -> Option<i64> {
+    v.as_i64()
+        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+}
+
+fn non_empty_str(v: &Value) -> Option<String> {
+    v.as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_nonzero_err_no(json: &Value) -> Option<i64> {
+    ["/data/err_no", "/err_no"]
+        .into_iter()
+        .find_map(|ptr| json.pointer(ptr).and_then(value_to_i64).filter(|n| *n != 0))
+}
+
+fn has_error_field(json: &Value) -> bool {
+    match json.get("error") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+fn extract_uncertain_code(json: &Value) -> Option<String> {
+    [
+        "/error/code",
+        "/data/code",
+        "/data/status",
+        "/code",
+        "/status",
+    ]
+    .into_iter()
+    .filter_map(|ptr| json.pointer(ptr).and_then(non_empty_str))
+    .map(|s| s.to_ascii_uppercase())
+    .find(|s| is_uncertain_outcome_code(s))
+}
+
+fn detect_cli_error(out: &CliCommandOutput) -> Option<CliErrorDetail> {
+    let json = out.json.as_ref().unwrap_or(&Value::Null);
+    let ok_false = json.get("ok").and_then(|v| v.as_bool()) == Some(false);
+    let err_no = extract_nonzero_err_no(json);
+    let has_error = has_error_field(json);
+
+    if out.exit_code == 0 && !ok_false && err_no.is_none() && !has_error {
+        return None;
+    }
+
+    let code = ["/error/code", "/data/code", "/code"]
+        .into_iter()
+        .find_map(|ptr| json.pointer(ptr).and_then(non_empty_str));
+    let msg = [
+        "/error/message",
+        "/data/err_msg",
+        "/err_msg",
+        "/message",
+        "/error",
+    ]
+    .into_iter()
+    .find_map(|ptr| json.pointer(ptr).and_then(non_empty_str));
+
+    let mut prefixes = Vec::new();
+    if let Some(ref c) = code {
+        prefixes.push(c.clone());
+    }
+    if let Some(n) = err_no {
+        prefixes.push(format!("err_no={n}"));
+    }
+
+    let summary = match (prefixes.is_empty(), msg) {
+        (false, Some(m)) => format!("{}: {m}", prefixes.join(", ")),
+        (false, None) => prefixes.join(", "),
+        (true, Some(m)) => m,
+        (true, None) if ok_false => "CLI returned ok=false".to_string(),
+        (true, None) if has_error => "CLI returned an error".to_string(),
+        (true, None) => format!("CLI exited with code {}", out.exit_code),
+    };
+
+    Some(CliErrorDetail {
+        code,
+        err_no,
+        summary,
+    })
 }
 
 /// Deterministic SHA-256 over `(profile, command_parts, canonical_sorted_json_args)`.
@@ -568,7 +762,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!outcome.executed);
-        assert_eq!(outcome.status, "WRITE_OUTCOME_UNKNOWN");
+        assert_eq!(outcome.status, "unknown");
+        assert!(outcome
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("REQUEST_TIMEOUT"));
         assert!(outcome.read_back_suggestion.is_some());
         assert_eq!(
             std::fs::read_to_string(&timeout_counter)
@@ -608,7 +807,12 @@ mod tests {
             .await
             .unwrap();
         assert!(!outcome2.executed);
-        assert_eq!(outcome2.status, "WRITE_OUTCOME_UNKNOWN");
+        assert_eq!(outcome2.status, "unknown");
+        assert!(outcome2
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("WRITE_OUTCOME_UNKNOWN"));
         assert_eq!(outcome2.log_id.as_deref(), Some("log_uncertain_99"));
         assert!(outcome2.read_back_suggestion.is_some());
         assert_eq!(
@@ -618,5 +822,321 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    fn write_envelope_script(
+        dir: &std::path::Path,
+        name: &str,
+        counter_file: &std::path::Path,
+        preview_payload: &str,
+        preview_exit: i32,
+        yes_payload: &str,
+        yes_exit: i32,
+    ) -> PathBuf {
+        let preview_path = dir.join(format!("{name}_preview.json"));
+        let yes_path = dir.join(format!("{name}_yes.json"));
+        std::fs::write(&preview_path, preview_payload.as_bytes()).unwrap();
+        std::fs::write(&yes_path, yes_payload.as_bytes()).unwrap();
+
+        #[cfg(windows)]
+        {
+            let script = dir.join(format!("{name}.cmd"));
+            let content = format!(
+                "@echo off\r\n\
+                setlocal enabledelayedexpansion\r\n\
+                set MODE=unknown\r\n\
+                for %%A in (%*) do (\r\n\
+                  if \"%%~A\"==\"--dry-run\" set MODE=dryrun\r\n\
+                  if \"%%~A\"==\"--yes\" set MODE=yes\r\n\
+                )\r\n\
+                if \"!MODE!\"==\"dryrun\" (\r\n\
+                  type \"{}\"\r\n\
+                  exit /b {preview_exit}\r\n\
+                )\r\n\
+                if \"!MODE!\"==\"yes\" (\r\n\
+                  echo x>>\"{}\"\r\n\
+                  type \"{}\"\r\n\
+                  exit /b {yes_exit}\r\n\
+                )\r\n\
+                exit /b 2\r\n",
+                preview_path.display(),
+                counter_file.display(),
+                yes_path.display()
+            );
+            std::fs::write(&script, content).unwrap();
+            script
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join(format!("{name}.sh"));
+            let content = format!(
+                "#!/bin/sh\n\
+                MODE=unknown\n\
+                for arg in \"$@\"; do\n\
+                  if [ \"$arg\" = \"--dry-run\" ]; then MODE=dryrun; fi\n\
+                  if [ \"$arg\" = \"--yes\" ]; then MODE=yes; fi\n\
+                done\n\
+                if [ \"$MODE\" = \"dryrun\" ]; then\n\
+                  cat \"{}\"\n\
+                  exit {preview_exit}\n\
+                fi\n\
+                if [ \"$MODE\" = \"yes\" ]; then\n\
+                  echo x >> \"{}\"\n\
+                  cat \"{}\"\n\
+                  exit {yes_exit}\n\
+                fi\n\
+                exit 2\n",
+                preview_path.display(),
+                counter_file.display(),
+                yes_path.display()
+            );
+            std::fs::write(&script, content).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        }
+    }
+
+    #[tokio::test]
+    async fn live_1_0_12_uncertain_and_failed_execute_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let preview_ok = r#"{"ok":true,"data":{"dry_run":true},"meta":{"schema_version":"1"}}"#;
+        let payload = serde_json::json!({"title": "1.0.12-test"});
+
+        for (name, error_code, expected_log_id) in [
+            ("unknown_1012", "WRITE_OUTCOME_UNKNOWN", "log_unknown_1012"),
+            ("timeout_1012", "REQUEST_TIMEOUT", "log_timeout_1012"),
+            ("canceled_1012", "REQUEST_CANCELED", "log_canceled_1012"),
+        ] {
+            let counter = dir.path().join(format!("{name}_count.txt"));
+            let yes_json = format!(
+                r#"{{"ok":false,"error":{{"code":"{error_code}","message":"uncertain write outcome","retryable":false,"log_id":"{expected_log_id}"}},"meta":{{"schema_version":"1"}}}}"#
+            );
+            let script =
+                write_envelope_script(dir.path(), name, &counter, preview_ok, 0, &yes_json, 1);
+            let runner = Arc::new(
+                CliRunner::new(
+                    script,
+                    "test",
+                    None,
+                    dir.path(),
+                    Duration::from_millis(5000),
+                )
+                .unwrap(),
+            );
+            let guard = WriteGuard::new(runner, false);
+            let preview = guard
+                .handle_write_command(&["publish", "create"], &payload, WriteMode::Preview, None)
+                .await
+                .unwrap();
+            let token = preview.confirm_token.unwrap();
+
+            let outcome = guard
+                .handle_write_command(
+                    &["publish", "create"],
+                    &payload,
+                    WriteMode::Execute,
+                    Some(&token),
+                )
+                .await
+                .unwrap();
+            assert!(!outcome.executed, "{name} must never mark executed=true");
+            assert_eq!(outcome.status, "unknown");
+            assert!(outcome.read_back_suggestion.is_some());
+            assert_eq!(outcome.log_id.as_deref(), Some(expected_log_id));
+            assert!(outcome.message.as_deref().unwrap().contains(error_code));
+            assert_eq!(
+                std::fs::read_to_string(&counter).unwrap().lines().count(),
+                1
+            );
+        }
+
+        // Definite failure: ok=false, exit_code=1, OPENAPI_ERROR + data.err_no
+        let fail_counter = dir.path().join("openapi_fail_count.txt");
+        let fail_yes = r#"{"ok":false,"data":{"err_no":28001001,"err_msg":"invalid content","log_id":"log_openapi_fail_1"},"error":{"code":"OPENAPI_ERROR","message":"invalid content","retryable":false,"http_status":400,"log_id":"log_openapi_fail_1"},"meta":{"schema_version":"1"}}"#;
+        let fail_script = write_envelope_script(
+            dir.path(),
+            "openapi_fail",
+            &fail_counter,
+            preview_ok,
+            0,
+            fail_yes,
+            1,
+        );
+        let fail_runner = Arc::new(
+            CliRunner::new(
+                fail_script,
+                "test",
+                None,
+                dir.path(),
+                Duration::from_millis(5000),
+            )
+            .unwrap(),
+        );
+        let fail_guard = WriteGuard::new(fail_runner, false);
+        let preview = fail_guard
+            .handle_write_command(&["publish", "create"], &payload, WriteMode::Preview, None)
+            .await
+            .unwrap();
+        let token = preview.confirm_token.unwrap();
+        let outcome = fail_guard
+            .handle_write_command(
+                &["publish", "create"],
+                &payload,
+                WriteMode::Execute,
+                Some(&token),
+            )
+            .await
+            .unwrap();
+        assert!(!outcome.executed);
+        assert_eq!(outcome.status, "failed");
+        assert_eq!(outcome.log_id.as_deref(), Some("log_openapi_fail_1"));
+        assert!(outcome.read_back_suggestion.is_some());
+        let result = outcome.result.unwrap();
+        assert_eq!(result["exit_code"], 1);
+        assert_eq!(result["code"], "OPENAPI_ERROR");
+        assert_eq!(result["err_no"], 28001001);
+        assert!(result["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid content"));
+        assert_eq!(
+            std::fs::read_to_string(&fail_counter)
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn live_1_0_12_failed_preview_does_not_mint_confirm_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = serde_json::json!({"title": "bad-preview"});
+        let yes_unused = r#"{"ok":true}"#;
+
+        // Case 1: ok=false + exit 1 + OPENAPI_ERROR during --dry-run
+        let counter1 = dir.path().join("preview_fail_1.txt");
+        let preview_err = r#"{"ok":false,"error":{"code":"OPENAPI_ERROR","message":"dry-run rejected","log_id":"log_preview_err_1"}}"#;
+        let script1 = write_envelope_script(
+            dir.path(),
+            "preview_err_1",
+            &counter1,
+            preview_err,
+            1,
+            yes_unused,
+            0,
+        );
+        let runner1 = Arc::new(
+            CliRunner::new(
+                script1,
+                "test",
+                None,
+                dir.path(),
+                Duration::from_millis(5000),
+            )
+            .unwrap(),
+        );
+        let guard1 = WriteGuard::new(runner1, false);
+        let err1 = guard1
+            .handle_write_command(&["publish", "create"], &payload, WriteMode::Preview, None)
+            .await
+            .unwrap_err();
+        match err1 {
+            WriteGuardError::PreviewFailed(msg) => {
+                assert!(msg.contains("OPENAPI_ERROR"));
+                assert!(msg.contains("dry-run rejected"));
+                assert!(msg.contains("log_preview_err_1"));
+            }
+            other => panic!("expected PreviewFailed, got {other:?}"),
+        }
+        assert!(guard1.tokens.lock().await.is_empty());
+
+        // Case 2: exit 0 or 1 with nested /data/err_no != 0 during --dry-run
+        let counter2 = dir.path().join("preview_fail_2.txt");
+        let preview_errno = r#"{"data":{"err_no":28001009,"err_msg":"quota exceeded","log_id":"log_preview_err_2"}}"#;
+        let script2 = write_envelope_script(
+            dir.path(),
+            "preview_err_2",
+            &counter2,
+            preview_errno,
+            1,
+            yes_unused,
+            0,
+        );
+        let runner2 = Arc::new(
+            CliRunner::new(
+                script2,
+                "test",
+                None,
+                dir.path(),
+                Duration::from_millis(5000),
+            )
+            .unwrap(),
+        );
+        let guard2 = WriteGuard::new(runner2, false);
+        let err2 = guard2
+            .handle_write_command(&["publish", "create"], &payload, WriteMode::Preview, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, WriteGuardError::PreviewFailed(_)));
+        assert!(guard2.tokens.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn disallowed_and_flag_injected_commands_are_rejected_in_preview_and_execute() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("allowlist_exec.txt");
+        let script = write_test_script(dir.path(), &counter);
+        let runner = Arc::new(
+            CliRunner::new(
+                script,
+                "test",
+                None,
+                dir.path(),
+                Duration::from_millis(5000),
+            )
+            .unwrap(),
+        );
+        let guard = WriteGuard::new(runner, false);
+        let payload = serde_json::json!({"title": "allowlist-check"});
+
+        // Mint a real token for valid command to ensure execute validation runs too.
+        let valid_preview = guard
+            .handle_write_command(&["publish", "create"], &payload, WriteMode::Preview, None)
+            .await
+            .unwrap();
+        let valid_token = valid_preview.confirm_token.unwrap();
+
+        let bad_commands: &[&[&str]] = &[
+            &["publish", "create", "--debug-unsafe"],
+            &["publish", "create", "--yes"],
+            &["auth", "logout"],
+            &[],
+            &["publish", ""],
+            &["publish ", "create"],
+        ];
+
+        for cmd in bad_commands {
+            let preview_err = guard
+                .handle_write_command(cmd, &payload, WriteMode::Preview, None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(preview_err, WriteGuardError::InvalidCommand(_)),
+                "preview should reject {cmd:?}, got {preview_err:?}"
+            );
+
+            let exec_err = guard
+                .handle_write_command(cmd, &payload, WriteMode::Execute, Some(&valid_token))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(exec_err, WriteGuardError::InvalidCommand(_)),
+                "execute should reject {cmd:?}, got {exec_err:?}"
+            );
+        }
+
+        assert!(!counter.exists());
     }
 }

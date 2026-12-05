@@ -48,7 +48,13 @@ impl CliRunner {
         let (auth_dir, profile_warning) = match profile.as_deref() {
             Some(name) => {
                 validate_profile_name(name)?;
-                let dir = data_dir.join("profiles").join(name).join("auth");
+                let raw_dir = data_dir.join("profiles").join(name).join("auth");
+                let dir = std::path::absolute(&raw_dir).map_err(|e| {
+                    CliError::ExecutionFailed(format!(
+                        "failed to resolve absolute profile auth dir '{}': {e}",
+                        raw_dir.display()
+                    ))
+                })?;
                 ensure_private_dir(&dir)?;
                 let warning = format!(
                     "Profile '{name}' overrides DOUYIN_OPEN_CLI_AUTH_DIR='{}'; credentials may be stored in plaintext on disk instead of OS native encrypted storage.",
@@ -480,5 +486,33 @@ mod tests {
         .unwrap();
         let err = runner4.run_json(["video", "text"]).await.unwrap_err();
         assert!(matches!(err, CliError::NonZeroExit { exit_code: 1, .. }));
+    }
+
+    #[test]
+    fn relative_data_dir_resolves_to_absolute_profile_auth_dir() {
+        let cwd = std::env::current_dir().unwrap();
+        let temp = tempfile::tempdir_in(&cwd).unwrap();
+        let rel_data_dir = temp.path().strip_prefix(&cwd).unwrap().to_path_buf();
+        assert!(rel_data_dir.is_relative());
+
+        let runner = CliRunner::new(
+            PathBuf::from("douyin-open-cli"),
+            "test",
+            Some("rel-prof".to_string()),
+            &rel_data_dir,
+            Duration::from_millis(5000),
+        )
+        .unwrap();
+
+        let auth_dir = runner.auth_dir().unwrap();
+        assert!(
+            auth_dir.is_absolute(),
+            "expected absolute auth_dir, got {}",
+            auth_dir.display()
+        );
+        assert!(runner
+            .profile_warning()
+            .unwrap()
+            .contains(&auth_dir.display().to_string()));
     }
 }

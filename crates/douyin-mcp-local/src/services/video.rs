@@ -34,12 +34,7 @@ pub async fn fetch_video_text(
     runner: &CliRunner,
     item_id: &str,
 ) -> Result<TranscriptResult, CliError> {
-    let trimmed_id = item_id.trim();
-    if trimmed_id.is_empty() {
-        return Err(CliError::ExecutionFailed(
-            "item_id must not be empty".to_string(),
-        ));
-    }
+    let trimmed_id = validate_item_id(item_id)?;
 
     let out = runner
         .run_json(["video", "text", "--video-id", trimmed_id])
@@ -96,14 +91,38 @@ fn build_list_args(
         args.push(ts.to_string());
     } else if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
         // douyin-open-cli 1.0.12 paginates via Cursor passed to the next --max-time.
+        let validated_cursor = validate_cursor(c)?;
         args.push("--max-time".to_string());
-        args.push(c.to_string());
+        args.push(validated_cursor.to_string());
     }
     if let Some(n) = count {
         args.push("--count".to_string());
         args.push(n.clamp(1, 30).to_string());
     }
     Ok(args)
+}
+
+fn validate_item_id(raw: &str) -> Result<&str, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.bytes().all(|b| b.is_ascii_digit())
+        || !trimmed.bytes().any(|b| b != b'0')
+    {
+        return Err(CliError::ExecutionFailed(format!(
+            "invalid item_id '{trimmed}': expected a positive integer"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn validate_cursor(raw: &str) -> Result<&str, CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CliError::ExecutionFailed(format!(
+            "invalid cursor '{trimmed}': expected a non-negative integer"
+        )));
+    }
+    Ok(trimmed)
 }
 
 fn parse_video_text(
@@ -813,5 +832,68 @@ mod tests {
             }
         });
         assert!(parse_video_text("bad", &other_err, None).is_err());
+    }
+
+    #[test]
+    fn validate_item_id_and_cursor_accept_valid_and_reject_invalid() {
+        assert_eq!(validate_item_id("1").unwrap(), "1");
+        assert_eq!(
+            validate_item_id(" 7400000000000001001 ").unwrap(),
+            "7400000000000001001"
+        );
+        for bad in [
+            "",
+            "   ",
+            "0",
+            "000",
+            "-1",
+            "+1",
+            "123abc",
+            "--debug-unsafe",
+        ] {
+            assert!(
+                validate_item_id(bad).is_err(),
+                "item_id '{bad}' should be rejected"
+            );
+        }
+
+        assert_eq!(validate_cursor("0").unwrap(), "0");
+        assert_eq!(validate_cursor(" 1767225600000 ").unwrap(), "1767225600000");
+        for bad in ["", "   ", "-1", "+100", "123abc", "--debug-unsafe"] {
+            assert!(
+                validate_cursor(bad).is_err(),
+                "cursor '{bad}' should be rejected"
+            );
+        }
+
+        assert!(build_list_args("video", "list", None, None, Some("0"), None, false).is_ok());
+        for bad_cursor in ["-1", "--debug-unsafe", "abc"] {
+            assert!(
+                build_list_args("video", "list", None, None, Some(bad_cursor), None, false)
+                    .is_err(),
+                "build_list_args should reject cursor '{bad_cursor}'"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_video_text_rejects_invalid_item_id_before_invoking_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = CliRunner::new(
+            dir.path().join("nonexistent-cli"),
+            "test",
+            None,
+            dir.path(),
+            std::time::Duration::from_millis(500),
+        )
+        .unwrap();
+
+        for bad_id in ["", "0", "-5", "123abc", "--debug-unsafe"] {
+            let err = fetch_video_text(&runner, bad_id).await.unwrap_err();
+            assert!(
+                matches!(err, CliError::ExecutionFailed(_)),
+                "expected ExecutionFailed validation error for '{bad_id}', got {err:?}"
+            );
+        }
     }
 }

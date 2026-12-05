@@ -22,7 +22,7 @@ use crate::{
     auth::AuthManager,
     cli::CliRunner,
     federation::CloudFederation,
-    guard::{WriteGuard, WriteMode},
+    guard::{validate_write_command, WriteGuard, WriteMode},
     services::{
         breakdown::local_video_breakdown,
         share_link::resolve_share_link,
@@ -422,11 +422,8 @@ impl LocalMcpServer {
         Parameters(params): Parameters<WriteActionParams>,
     ) -> Result<CallToolResult, McpError> {
         let cmd_refs: Vec<&str> = params.command.iter().map(String::as_str).collect();
-        if cmd_refs.is_empty() {
-            return Ok(Self::tool_err(
-                "invalid_command",
-                "command must not be empty",
-            ));
+        if let Err(err) = validate_write_command(&cmd_refs) {
+            return Ok(Self::tool_err("invalid_command", err.to_string()));
         }
         match self
             .write_guard
@@ -597,6 +594,84 @@ impl ServerHandler for LocalMcpServer {
                 format!("unknown resource URI '{other}'"),
                 None,
             )),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn douyin_write_action_rejects_disallowed_and_flag_injected_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Arc::new(
+            CliRunner::new(
+                dir.path().join("nonexistent-cli"),
+                "test",
+                None,
+                dir.path(),
+                Duration::from_millis(500),
+            )
+            .unwrap(),
+        );
+        let auth = Arc::new(AuthManager::new(runner.clone(), true));
+        let write_guard = Arc::new(WriteGuard::new(runner.clone(), false));
+        let federation =
+            Arc::new(CloudFederation::connect(None, None, Duration::from_millis(100)).await);
+        let capabilities = CapabilityMatrix {
+            cli_version: "1.0.12".to_string(),
+            cli_path: dir.path().join("nonexistent-cli").display().to_string(),
+            auth_login: true,
+            auth_status: true,
+            auth_logout: true,
+            video_list: true,
+            video_text: true,
+            user_favorites: true,
+            supports_write_commands: true,
+            discovered_commands: vec!["publish create".to_string()],
+        };
+        let server = LocalMcpServer::new(
+            runner,
+            auth,
+            write_guard,
+            federation,
+            capabilities,
+            dir.path().to_path_buf(),
+            false,
+        );
+
+        let rejected = [
+            vec!["publish".into(), "create".into(), "--debug-unsafe".into()],
+            vec!["publish".into(), "create".into(), "--yes".into()],
+            vec!["auth".into(), "logout".into()],
+        ];
+
+        for command in rejected {
+            for mode in [WriteMode::Preview, WriteMode::Execute] {
+                let res = server
+                    .douyin_write_action(Parameters(WriteActionParams {
+                        command: command.clone(),
+                        payload: serde_json::json!({ "title": "test" }),
+                        mode,
+                        confirm_token: Some("wct_dummy".to_string()),
+                    }))
+                    .await
+                    .unwrap();
+                assert_eq!(res.is_error, Some(true), "expected error for {command:?}");
+                let text = res
+                    .content
+                    .first()
+                    .and_then(|c| c.as_text())
+                    .map(|t| t.text.as_str())
+                    .unwrap_or("");
+                assert!(
+                    text.contains("invalid_command"),
+                    "expected invalid_command in '{text}'"
+                );
+            }
         }
     }
 }
