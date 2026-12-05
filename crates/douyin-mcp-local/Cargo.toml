@@ -1,0 +1,58 @@
+[package]
+name = "douyin-mcp-local"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "douyin-mcp-local"
+path = "src/main.rs"
+
+[[bin]]
+name = "mock-douyin-open-cli"
+path = "src/bin/mock-douyin-open-cli.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+directories = { workspace = true }
+douyin-mcp-common = { workspace = true }
+futures = { workspace = true }
+http = { workspace = true }
+reqwest = { workspace = true }
+rmcp = { workspace = true, features = [
+    "server",
+    "client",
+    "macros",
+    "schemars",
+    "base64",
+    "chrono",
+    "transport-io",
+    "transport-streamable-http-client",
+    "transport-streamable-http-client-reqwest",
+    "reqwest-tls-no-provider",
+] }
+rustls = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+douyin-mcp-cloud = { path = "../douyin-mcp-cloud" }
+rmcp = { workspace = true, features = [
+    "client",
+    "transport-child-process",
+] }

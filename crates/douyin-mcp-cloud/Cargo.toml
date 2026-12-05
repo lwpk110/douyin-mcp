@@ -1,0 +1,41 @@
+[package]
+name = "douyin-mcp-cloud"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true }
+clap = { workspace = true }
+douyin-mcp-common = { workspace = true }
+http = { workspace = true }
+rmcp = { workspace = true, features = [
+    "server",
+    "macros",
+    "schemars",
+    "base64",
+    "chrono",
+    "transport-streamable-http-server",
+    "transport-streamable-http-server-session",
+] }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+rmcp = { workspace = true, features = [
+    "client",
+    "transport-streamable-http-client",
+    "transport-streamable-http-client-reqwest",
+    "reqwest-tls-no-provider",
+] }
+rustls = { workspace = true }
