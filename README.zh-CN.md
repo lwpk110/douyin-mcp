@@ -53,13 +53,219 @@
 
 ---
 
-## 快速开始与 CLI 配置
+## 快速开始
 
-需要 **Rust `1.88+`**（纯 Rust `rustls` + `ring`，零 C/CGO/OpenSSL/CMake 运行时依赖）：
+### 环境准备
+
+- **Rust `1.88.0+`**（纯 Rust `rustls` + `ring`，零 C/CGO/OpenSSL/CMake 运行时依赖）
+- **可选 — `douyin-open-cli >= 1.0.12`**：仅真实抖音账号实机调用时需要（离线 Mock 测试无需安装）
+- **可选 — Node.js（`npx`）**：用于通过 MCP Inspector 交互式调试工具
+
+### 克隆与构建
 
 ```bash
+git clone https://github.com/lwpk110/douyin-mcp.git
+cd douyin-mcp
 cargo build --workspace
 ```
+
+### 极简两步启动
+
+> 以下出现的 `demo-*` Token 均为非生产演示占位符。由于 `douyin-mcp-local` 通过 **stdio MCP JSON-RPC** 通信，请通过 MCP 客户端（Claude Desktop、Cursor、Cherry Studio）或 [MCP Inspector](#使用-mcp-inspector-交互调试) 启动，不要在裸终端中手动键入标准输入。
+
+#### 方式 A：离线 Mock + 本地云端（无需登录抖音账号）
+
+1. **终端 1 — 启动 `douyin-mcp-cloud`：**
+
+**Windows (PowerShell)：**
+```powershell
+$env:DOUYIN_CLOUD_TOKENS = "demo-pro-key:pro,demo-free-key:free"
+cargo run -p douyin-mcp-cloud -- --bind 127.0.0.1:8787
+```
+
+**macOS / Linux (Bash)：**
+```bash
+DOUYIN_CLOUD_TOKENS="demo-pro-key:pro,demo-free-key:free" \
+  cargo run -p douyin-mcp-cloud -- --bind 127.0.0.1:8787
+```
+
+2. **终端 2 — 使用 `mock-douyin-open-cli` 启动 `douyin-mcp-local`（通过 MCP Inspector）：**
+
+**Windows (PowerShell)：**
+```powershell
+$env:DOUYIN_PRO_URL = "http://127.0.0.1:8787/mcp"
+$env:DOUYIN_PRO_TOKEN = "demo-pro-key"
+npx @modelcontextprotocol/inspector .\target\debug\douyin-mcp-local.exe `
+  --cli-path .\target\debug\mock-douyin-open-cli.exe `
+  --profile offline-demo `
+  --no-browser
+```
+
+**macOS / Linux (Bash)：**
+```bash
+DOUYIN_PRO_URL="http://127.0.0.1:8787/mcp" \
+DOUYIN_PRO_TOKEN="demo-pro-key" \
+npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local \
+  --cli-path ./target/debug/mock-douyin-open-cli \
+  --profile offline-demo \
+  --no-browser
+```
+
+#### 方式 B：真实 `douyin-open-cli` 纯本地模式（无需启动云端）
+
+1. 确认官方 CLI 已安装：
+
+```bash
+douyin-open-cli --version
+# 预期输出：douyin-open-cli 1.0.12（或更高版本）
+```
+
+2. 以只读纯本地模式启动 `douyin-mcp-local`（省略 `--cloud-url` / `--cloud-token`）：
+
+**Windows (PowerShell)：**
+```powershell
+.\target\debug\douyin-mcp-local.exe --read-only
+# 或使用 MCP Inspector 交互调试：
+npx @modelcontextprotocol/inspector .\target\debug\douyin-mcp-local.exe --read-only
+```
+
+**macOS / Linux (Bash)：**
+```bash
+./target/debug/douyin-mcp-local --read-only
+# 或使用 MCP Inspector 交互调试：
+npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --read-only
+```
+
+---
+
+## 本地开发启动
+
+在日常 Rust 开发调试中，建议使用**双终端 `cargo run` 工作流**直接从源码运行。
+
+> **日志说明**：`douyin-mcp-cloud` 与 `douyin-mcp-local` 均将 `tracing` 日志（如 `RUST_LOG=debug`）输出到 **`stderr`**。其中 `douyin-mcp-local` 的 **`stdout` 严格保留给 stdio MCP JSON-RPC** 协议帧，开启调试日志不会污染协议通道。
+
+### 终端 1：携带调试日志启动 `douyin-mcp-cloud` 并验证 `/health`
+
+**Windows (PowerShell)：**
+```powershell
+$env:RUST_LOG = "debug"
+$env:DOUYIN_CLOUD_TOKENS = "demo-pro-key:pro,demo-free-key:free"
+cargo run -p douyin-mcp-cloud -- --bind 127.0.0.1:8787
+
+# 在另一个终端中验证健康检查：
+Invoke-RestMethod -Uri "http://127.0.0.1:8787/health"
+```
+
+**macOS / Linux (Bash)：**
+```bash
+RUST_LOG=debug \
+DOUYIN_CLOUD_TOKENS="demo-pro-key:pro,demo-free-key:free" \
+  cargo run -p douyin-mcp-cloud -- --bind 127.0.0.1:8787
+
+# 在另一个终端中验证健康检查：
+curl -fsS http://127.0.0.1:8787/health
+```
+
+### 终端 2：通过 `cargo run` 启动 `douyin-mcp-local`
+
+按需选择以下三种开发模式之一：
+
+1. **Mock CLI 开发模式**（如尚未执行过 `cargo build --workspace`，请先构建 `mock-douyin-open-cli`）：
+
+**Windows (PowerShell)：**
+```powershell
+cargo build -p douyin-mcp-local --bin mock-douyin-open-cli
+$env:RUST_LOG = "debug"
+cargo run -p douyin-mcp-local -- `
+  --cli-path .\target\debug\mock-douyin-open-cli.exe `
+  --profile dev-mock `
+  --no-browser `
+  --cloud-url http://127.0.0.1:8787/mcp `
+  --cloud-token demo-pro-key
+```
+
+**macOS / Linux (Bash)：**
+```bash
+cargo build -p douyin-mcp-local --bin mock-douyin-open-cli
+RUST_LOG=debug cargo run -p douyin-mcp-local -- \
+  --cli-path ./target/debug/mock-douyin-open-cli \
+  --profile dev-mock \
+  --no-browser \
+  --cloud-url http://127.0.0.1:8787/mcp \
+  --cloud-token demo-pro-key
+```
+
+2. **真实 `douyin-open-cli` 联邦开发模式**（连接终端 1 的本地云端）：
+
+**Windows (PowerShell)：**
+```powershell
+$env:RUST_LOG = "debug"
+cargo run -p douyin-mcp-local -- `
+  --no-browser `
+  --cloud-url http://127.0.0.1:8787/mcp `
+  --cloud-token demo-pro-key
+```
+
+**macOS / Linux (Bash)：**
+```bash
+RUST_LOG=debug cargo run -p douyin-mcp-local -- \
+  --no-browser \
+  --cloud-url http://127.0.0.1:8787/mcp \
+  --cloud-token demo-pro-key
+```
+
+3. **纯本地开发模式（不连云端）**：
+
+**Windows (PowerShell)：**
+```powershell
+$env:RUST_LOG = "debug"
+cargo run -p douyin-mcp-local -- --read-only
+```
+
+**macOS / Linux (Bash)：**
+```bash
+RUST_LOG=debug cargo run -p douyin-mcp-local -- --read-only
+```
+
+### 使用 MCP Inspector 交互调试
+
+需要安装 Node.js（提供 `npx`）。既可以直接调试已编译的二进制程序，也可以通过 `cargo run -q` 从源码启动：
+
+**Windows (PowerShell)：**
+```powershell
+$env:RUST_LOG = "debug"
+$env:DOUYIN_PRO_URL = "http://127.0.0.1:8787/mcp"
+$env:DOUYIN_PRO_TOKEN = "demo-pro-key"
+npx @modelcontextprotocol/inspector .\target\debug\douyin-mcp-local.exe --no-browser
+# 或在频繁改代码期间直接通过 Cargo 启动：
+npx @modelcontextprotocol/inspector cargo run -q -p douyin-mcp-local -- --no-browser
+```
+
+**macOS / Linux (Bash)：**
+```bash
+RUST_LOG=debug \
+DOUYIN_PRO_URL="http://127.0.0.1:8787/mcp" \
+DOUYIN_PRO_TOKEN="demo-pro-key" \
+npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --no-browser
+# 或在频繁改代码期间直接通过 Cargo 启动：
+RUST_LOG=debug DOUYIN_PRO_URL="http://127.0.0.1:8787/mcp" DOUYIN_PRO_TOKEN="demo-pro-key" \
+  npx @modelcontextprotocol/inspector cargo run -q -p douyin-mcp-local -- --no-browser
+```
+
+### 开发验证闭环
+
+每次提交前建议依次执行格式检查、Lint、全量测试以及端到端联邦测试：
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p douyin-mcp-local --test e2e_federation
+```
+
+---
+
+## CLI 配置参考
 
 ### `douyin-mcp-cloud` 参数与环境变量
 
