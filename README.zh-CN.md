@@ -4,6 +4,8 @@
 
 面向抖音官方 CLI（`douyin-open-cli 1.0.12+`）的 Rust 联邦式 Model Context Protocol（MCP）工作区，将**本地 stdio 官方桥接服务**（`douyin-mcp-local`）与**远程 VPS 增值 Streamable HTTP 服务端**（`douyin-mcp-cloud`）协同组合。
 
+> **使用指南与实战手册**：查看完整客户端接入配置与六大抖音实战操作场景，请参阅 [`docs/USAGE_GUIDE.zh-CN.md`](docs/USAGE_GUIDE.zh-CN.md)（[English](docs/USAGE_GUIDE.md)）。
+
 ---
 
 ## 联邦式架构
@@ -389,6 +391,8 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --no-browser
 ---
 
 ## MCP 客户端配置示例
+
+> 详细的图文级接入步骤、Windows 路径转义说明、MCP Inspector 校验与六大实战场景用法，请参阅 [`docs/USAGE_GUIDE.zh-CN.md`](docs/USAGE_GUIDE.zh-CN.md)（[English](docs/USAGE_GUIDE.md)）。
 
 ### Claude Desktop（`claude_desktop_config.json`）
 
