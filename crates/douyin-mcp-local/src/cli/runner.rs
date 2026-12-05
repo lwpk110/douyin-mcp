@@ -168,8 +168,8 @@ impl CliRunner {
                 return Ok(out);
             }
             // Some CLI commands return structured JSON with err_no + exit_code != 0.
-            // Let higher-level handlers inspect err_no when JSON is valid.
-            if json.get("err_no").is_some() || json.get("status").is_some() {
+            // Let higher-level handlers inspect err_no/error payloads when JSON is valid.
+            if is_structured_non_zero_json(json) {
                 return Ok(out);
             }
         }
@@ -279,13 +279,26 @@ fn parse_stdout_json(stdout: &str) -> Option<Value> {
     None
 }
 
+fn is_structured_non_zero_json(json: &Value) -> bool {
+    json.get("err_no").is_some()
+        || json.pointer("/data/err_no").is_some()
+        || json.get("status").is_some()
+        || json.pointer("/data/status").is_some()
+        || (json.get("ok").and_then(|v| v.as_bool()) == Some(false)
+            && (json.get("data").is_some() || json.get("error").is_some()))
+}
+
 pub fn extract_log_id(value: &Value) -> Option<String> {
-    value
-        .get("log_id")
-        .or_else(|| value.pointer("/data/log_id"))
-        .or_else(|| value.pointer("/extra/log_id"))
-        .and_then(|v| v.as_str())
-        .map(ToString::to_string)
+    ["/log_id", "/data/log_id", "/error/log_id", "/extra/log_id"]
+        .into_iter()
+        .find_map(|ptr| {
+            value
+                .pointer(ptr)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
 }
 
 fn is_upgrade_warning(line: &str) -> bool {
@@ -339,5 +352,133 @@ mod tests {
         let warnings = extract_stderr_warnings(stderr);
         assert_eq!(warnings.len(), 1);
         assert!(non_upgrade_stderr(stderr).is_none());
+    }
+
+    fn write_json_exit_script(dir: &Path, name: &str, payload: &str, exit_code: i32) -> PathBuf {
+        let payload_path = dir.join(format!("{name}.json"));
+        std::fs::write(&payload_path, payload.as_bytes()).unwrap();
+
+        #[cfg(windows)]
+        {
+            let script = dir.join(format!("{name}.cmd"));
+            let content = format!(
+                "@echo off\r\ntype \"{}\"\r\nexit /b {exit_code}\r\n",
+                payload_path.display()
+            );
+            std::fs::write(&script, content).unwrap();
+            script
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join(format!("{name}.sh"));
+            let content = format!(
+                "#!/bin/sh\ncat \"{}\"\nexit {exit_code}\n",
+                payload_path.display()
+            );
+            std::fs::write(&script, content).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        }
+    }
+
+    #[test]
+    fn extract_log_id_searches_top_level_data_and_error_in_order() {
+        let all_three = serde_json::json!({
+            "log_id": "top_1",
+            "data": { "log_id": "data_2" },
+            "error": { "log_id": "err_3" }
+        });
+        assert_eq!(extract_log_id(&all_three).as_deref(), Some("top_1"));
+
+        let data_and_error = serde_json::json!({
+            "log_id": null,
+            "data": { "log_id": "data_2" },
+            "error": { "log_id": "err_3" }
+        });
+        assert_eq!(extract_log_id(&data_and_error).as_deref(), Some("data_2"));
+
+        let error_only = serde_json::json!({
+            "log_id": "",
+            "data": { "log_id": "  " },
+            "error": { "log_id": "err_3" }
+        });
+        assert_eq!(extract_log_id(&error_only).as_deref(), Some("err_3"));
+
+        let empty = serde_json::json!({"ok": true});
+        assert_eq!(extract_log_id(&empty), None);
+    }
+
+    #[tokio::test]
+    async fn run_json_accepts_structured_non_zero_exit_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Case 1: Live 1.0.12 video text error exiting with code 1.
+        let video_err_payload = r#"{"ok":false,"data":{"err_no":28001007,"err_msg":"只能查自己的视频","log_id":"log_123"},"error":{"log_id":"log_123"}}"#;
+        let video_err_script =
+            write_json_exit_script(dir.path(), "video_err", video_err_payload, 1);
+        let runner = CliRunner::new(
+            video_err_script,
+            "test",
+            None,
+            dir.path(),
+            Duration::from_millis(5000),
+        )
+        .unwrap();
+        let out = runner.run_json(["video", "text"]).await.unwrap();
+        assert_eq!(out.exit_code, 1);
+        assert_eq!(out.log_id.as_deref(), Some("log_123"));
+        let json = out.json.unwrap();
+        assert_eq!(
+            json.pointer("/data/err_no").and_then(|v| v.as_i64()),
+            Some(28001007)
+        );
+        assert_eq!(
+            json.pointer("/data/err_msg").and_then(|v| v.as_str()),
+            Some("只能查自己的视频")
+        );
+
+        // Case 2: ok:false with error object only and /error/log_id.
+        let err_obj_payload = r#"{"ok":false,"error":{"code":"AUTH_REQUIRED","message":"login required","log_id":"err_log_456"}}"#;
+        let err_obj_script = write_json_exit_script(dir.path(), "err_obj", err_obj_payload, 1);
+        let runner2 = CliRunner::new(
+            err_obj_script,
+            "test",
+            None,
+            dir.path(),
+            Duration::from_millis(5000),
+        )
+        .unwrap();
+        let out2 = runner2.run_json(["auth", "status"]).await.unwrap();
+        assert_eq!(out2.exit_code, 1);
+        assert_eq!(out2.log_id.as_deref(), Some("err_log_456"));
+
+        // Case 3: nested /data/status on non-zero exit.
+        let status_payload = r#"{"data":{"status":"expired"}}"#;
+        let status_script = write_json_exit_script(dir.path(), "data_status", status_payload, 1);
+        let runner3 = CliRunner::new(
+            status_script,
+            "test",
+            None,
+            dir.path(),
+            Duration::from_millis(5000),
+        )
+        .unwrap();
+        let out3 = runner3.run_json(["auth", "status"]).await.unwrap();
+        assert_eq!(out3.exit_code, 1);
+
+        // Case 4: unstructured JSON with non-zero exit still returns CliError::NonZeroExit.
+        let bad_payload = r#"{"unexpected":"failure"}"#;
+        let bad_script = write_json_exit_script(dir.path(), "bad_exit", bad_payload, 1);
+        let runner4 = CliRunner::new(
+            bad_script,
+            "test",
+            None,
+            dir.path(),
+            Duration::from_millis(5000),
+        )
+        .unwrap();
+        let err = runner4.run_json(["video", "text"]).await.unwrap_err();
+        assert!(matches!(err, CliError::NonZeroExit { exit_code: 1, .. }));
     }
 }

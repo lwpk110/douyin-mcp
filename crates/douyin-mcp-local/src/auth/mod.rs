@@ -27,6 +27,14 @@ pub struct AuthStatusSummary {
     pub authenticated: bool,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reauthorization_required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_scopes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_scopes_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub account_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_id: Option<String>,
@@ -478,26 +486,72 @@ fn json_f64(root: &Value, key: &str) -> Option<f64> {
         .and_then(|v| v.as_f64())
 }
 
+fn non_empty_json_str(root: &Value, key: &str) -> Option<String> {
+    json_str(root, key).filter(|s| !s.trim().is_empty())
+}
+
+fn json_str_vec(root: &Value, key: &str) -> Vec<String> {
+    root.get("data")
+        .and_then(|d| d.get(key))
+        .or_else(|| root.get(key))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn json_array_len(root: &Value, key: &str) -> Option<usize> {
+    root.get("data")
+        .and_then(|d| d.get(key))
+        .or_else(|| root.get(key))
+        .and_then(|v| v.as_array())
+        .map(Vec::len)
+}
+
 fn parse_auth_status(
     json: &Value,
     log_id: Option<String>,
     stderr_warnings: Vec<String>,
 ) -> AuthStatusSummary {
-    let status = json_str(json, "status").unwrap_or_else(|| "unknown".to_string());
-    let authenticated = json_bool(json, "authenticated").unwrap_or_else(|| {
-        matches!(
-            status.to_ascii_lowercase().as_str(),
-            "authenticated" | "success" | "logged_in" | "active"
-        )
-    });
+    let credential_status = non_empty_json_str(json, "credential_status");
+    let logged_in = json_bool(json, "logged_in");
+    let status = credential_status
+        .clone()
+        .or_else(|| non_empty_json_str(json, "status"))
+        .unwrap_or_else(|| {
+            if logged_in == Some(true) {
+                "logged_in".to_string()
+            } else {
+                "unknown".to_string()
+            }
+        });
+    let authenticated = logged_in
+        .or_else(|| json_bool(json, "authenticated"))
+        .unwrap_or_else(|| {
+            matches!(
+                status.to_ascii_lowercase().as_str(),
+                "authenticated" | "success" | "logged_in" | "active" | "valid"
+            )
+        });
+
     AuthStatusSummary {
         authenticated,
         status,
-        account_name: json_str(json, "account_name")
-            .or_else(|| json_str(json, "nickname"))
-            .or_else(|| json_str(json, "user_name")),
-        open_id: json_str(json, "open_id"),
-        expires_at: json_str(json, "expires_at"),
+        credential_status,
+        reauthorization_required: json_bool(json, "reauthorization_required"),
+        missing_scopes: json_str_vec(json, "missing_scopes"),
+        requested_scopes_count: json_array_len(json, "requested_scopes"),
+        account_name: non_empty_json_str(json, "account_name")
+            .or_else(|| non_empty_json_str(json, "nickname"))
+            .or_else(|| non_empty_json_str(json, "user_name")),
+        open_id: non_empty_json_str(json, "open_id"),
+        expires_at: non_empty_json_str(json, "expires_at"),
         log_id: log_id.or_else(|| extract_log_id(json)),
         stderr_warnings,
     }
@@ -508,17 +562,215 @@ fn parse_complete_status(
     log_id: Option<String>,
     stderr_warnings: Vec<String>,
 ) -> AuthStatusSummary {
-    let status = json_str(json, "status")
-        .unwrap_or_else(|| "pending".to_string())
+    let credential_status = non_empty_json_str(json, "credential_status");
+    let logged_in = json_bool(json, "logged_in");
+    let status = non_empty_json_str(json, "status")
+        .or_else(|| credential_status.clone())
+        .unwrap_or_else(|| {
+            if logged_in == Some(true) {
+                "success".to_string()
+            } else {
+                "pending".to_string()
+            }
+        })
         .to_ascii_lowercase();
-    let authenticated = matches!(status.as_str(), "success" | "authenticated");
+    let authenticated = logged_in
+        .or_else(|| json_bool(json, "authenticated"))
+        .unwrap_or(matches!(
+            status.as_str(),
+            "success" | "authenticated" | "logged_in" | "active" | "valid"
+        ));
+
     AuthStatusSummary {
         authenticated,
         status,
-        account_name: json_str(json, "account_name").or_else(|| json_str(json, "nickname")),
-        open_id: json_str(json, "open_id"),
-        expires_at: json_str(json, "expires_at"),
+        credential_status,
+        reauthorization_required: json_bool(json, "reauthorization_required"),
+        missing_scopes: json_str_vec(json, "missing_scopes"),
+        requested_scopes_count: json_array_len(json, "requested_scopes"),
+        account_name: non_empty_json_str(json, "account_name")
+            .or_else(|| non_empty_json_str(json, "nickname"))
+            .or_else(|| non_empty_json_str(json, "user_name")),
+        open_id: non_empty_json_str(json, "open_id"),
+        expires_at: non_empty_json_str(json, "expires_at"),
         log_id: log_id.or_else(|| extract_log_id(json)),
         stderr_warnings,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_auth_status_live_1_0_12_payload_and_strips_secrets() {
+        let payload = serde_json::json!({
+            "ok": true,
+            "data": {
+                "credential_status": "valid",
+                "expires_at": "2026-12-05T11:19:06.4420399+08:00",
+                "logged_in": true,
+                "missing_scopes": [],
+                "open_id": "_000_open_id_demo",
+                "reauthorization_reason": "",
+                "reauthorization_required": false,
+                "requested_scopes": ["user_info", "video.list.bind", "video.data.bind"],
+                "required_scopes": ["user_info", "video.list.bind", "video.data.bind"],
+                "scope_verification": "verified",
+                "access_token": "secret_access_token_should_never_leak",
+                "refresh_token": "secret_refresh_token_should_never_leak",
+                "client_secret": "secret_client_should_never_leak"
+            },
+            "meta": { "schema_version": "1" }
+        });
+
+        let summary = parse_auth_status(&payload, None, Vec::new());
+        assert!(summary.authenticated);
+        assert_eq!(summary.status, "valid");
+        assert_eq!(summary.credential_status.as_deref(), Some("valid"));
+        assert_eq!(summary.reauthorization_required, Some(false));
+        assert!(summary.missing_scopes.is_empty());
+        assert_eq!(summary.requested_scopes_count, Some(3));
+        assert_eq!(summary.open_id.as_deref(), Some("_000_open_id_demo"));
+        assert_eq!(
+            summary.expires_at.as_deref(),
+            Some("2026-12-05T11:19:06.4420399+08:00")
+        );
+
+        let serialized = serde_json::to_value(&summary).unwrap();
+        let serialized_text = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized_text.contains("access_token"));
+        assert!(!serialized_text.contains("refresh_token"));
+        assert!(!serialized_text.contains("client_secret"));
+        assert!(!serialized_text.contains("secret_"));
+        assert!(!serialized_text.contains("reauthorization_reason"));
+        assert!(serialized.get("missing_scopes").is_none());
+        assert_eq!(
+            serialized
+                .get("requested_scopes_count")
+                .and_then(|v| v.as_u64()),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn parse_auth_status_logged_out_expired_and_missing_scopes() {
+        let expired = serde_json::json!({
+            "ok": true,
+            "data": {
+                "credential_status": "expired",
+                "logged_in": false,
+                "missing_scopes": ["video.list.bind", "video.data.bind"],
+                "reauthorization_required": true,
+                "requested_scopes": ["user_info"],
+                "open_id": ""
+            }
+        });
+        let summary = parse_auth_status(&expired, None, Vec::new());
+        assert!(!summary.authenticated);
+        assert_eq!(summary.status, "expired");
+        assert_eq!(summary.credential_status.as_deref(), Some("expired"));
+        assert_eq!(summary.reauthorization_required, Some(true));
+        assert_eq!(
+            summary.missing_scopes,
+            vec!["video.list.bind".to_string(), "video.data.bind".to_string()]
+        );
+        assert_eq!(summary.requested_scopes_count, Some(1));
+        assert_eq!(summary.open_id, None);
+
+        let logged_in_only = serde_json::json!({ "ok": true, "data": { "logged_in": true } });
+        let summary_in = parse_auth_status(&logged_in_only, None, Vec::new());
+        assert!(summary_in.authenticated);
+        assert_eq!(summary_in.status, "logged_in");
+
+        let logged_out_only = serde_json::json!({ "ok": true, "data": { "logged_in": false } });
+        let summary_out = parse_auth_status(&logged_out_only, None, Vec::new());
+        assert!(!summary_out.authenticated);
+        assert_eq!(summary_out.status, "unknown");
+
+        let cred_valid_only =
+            serde_json::json!({ "ok": true, "data": { "credential_status": "valid" } });
+        let summary_valid = parse_auth_status(&cred_valid_only, None, Vec::new());
+        assert!(summary_valid.authenticated);
+        assert_eq!(summary_valid.status, "valid");
+    }
+
+    #[test]
+    fn parse_auth_status_and_complete_legacy_mock_compatibility() {
+        let legacy_authed = serde_json::json!({
+            "err_no": 0,
+            "log_id": "mock_log_auth_status_001",
+            "data": {
+                "status": "authenticated",
+                "authenticated": true,
+                "account_name": "DouyinDemoCreator",
+                "open_id": "open_demo_8801",
+                "expires_at": "2027-01-01T00:00:00Z",
+                "access_token": "mock_secret_access_token_never_leak"
+            }
+        });
+        let summary_authed = parse_auth_status(&legacy_authed, None, Vec::new());
+        assert!(summary_authed.authenticated);
+        assert_eq!(summary_authed.status, "authenticated");
+        assert_eq!(summary_authed.credential_status, None);
+        assert_eq!(summary_authed.reauthorization_required, None);
+        assert!(summary_authed.missing_scopes.is_empty());
+        assert_eq!(summary_authed.requested_scopes_count, None);
+        assert_eq!(
+            summary_authed.account_name.as_deref(),
+            Some("DouyinDemoCreator")
+        );
+        assert_eq!(
+            summary_authed.log_id.as_deref(),
+            Some("mock_log_auth_status_001")
+        );
+        let serialized = serde_json::to_value(&summary_authed).unwrap();
+        assert!(serialized.get("credential_status").is_none());
+        assert!(serialized.get("reauthorization_required").is_none());
+        assert!(serialized.get("missing_scopes").is_none());
+        assert!(serialized.get("requested_scopes_count").is_none());
+
+        let legacy_logged_out = serde_json::json!({
+            "err_no": 0,
+            "data": {
+                "status": "logged_out",
+                "authenticated": false
+            }
+        });
+        let summary_out = parse_auth_status(&legacy_logged_out, None, Vec::new());
+        assert!(!summary_out.authenticated);
+        assert_eq!(summary_out.status, "logged_out");
+
+        let complete_pending = serde_json::json!({
+            "err_no": 0,
+            "data": { "status": "pending" }
+        });
+        let pending = parse_complete_status(&complete_pending, None, Vec::new());
+        assert!(!pending.authenticated);
+        assert_eq!(pending.status, "pending");
+
+        let complete_success = serde_json::json!({
+            "err_no": 0,
+            "data": { "status": "success", "open_id": "open_demo_8801" }
+        });
+        let success = parse_complete_status(&complete_success, None, Vec::new());
+        assert!(success.authenticated);
+        assert_eq!(success.status, "success");
+
+        let complete_v1_0_12 = serde_json::json!({
+            "ok": true,
+            "data": {
+                "logged_in": true,
+                "credential_status": "valid",
+                "reauthorization_required": false,
+                "missing_scopes": [],
+                "requested_scopes": ["user_info"]
+            }
+        });
+        let completed_live = parse_complete_status(&complete_v1_0_12, None, Vec::new());
+        assert!(completed_live.authenticated);
+        assert_eq!(completed_live.status, "valid");
+        assert_eq!(completed_live.credential_status.as_deref(), Some("valid"));
+        assert_eq!(completed_live.requested_scopes_count, Some(1));
     }
 }
