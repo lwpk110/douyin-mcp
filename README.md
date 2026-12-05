@@ -1,5 +1,7 @@
 # douyin-mcp
 
+English | [简体中文](README.zh-CN.md)
+
 Rust federated Model Context Protocol (MCP) workspace for the official Douyin CLI (`douyin-open-cli 1.0.12+`), pairing a **local stdio official bridge** (`douyin-mcp-local`) with a **remote VPS value-add Streamable HTTP server** (`douyin-mcp-cloud`).
 
 ---
@@ -51,13 +53,219 @@ Rust federated Model Context Protocol (MCP) workspace for the official Douyin CL
 
 ---
 
-## Quickstart & CLI Configuration
+## Quickstart
 
-Requires **Rust `1.88+`** (pure Rust `rustls` + `ring`, zero C/CGO/OpenSSL/CMake runtime dependency):
+### Prerequisites
+
+- **Rust `1.88.0+`** (pure Rust `rustls` + `ring`, zero C/CGO/OpenSSL/CMake runtime dependency)
+- **Optional — `douyin-open-cli >= 1.0.12`**: only required for live Douyin account calls (not needed for offline Mock testing)
+- **Optional — Node.js (`npx`)**: for interactive tool testing with MCP Inspector
+
+### Clone & Build
 
 ```bash
+git clone https://github.com/lwpk110/douyin-mcp.git
+cd douyin-mcp
 cargo build --workspace
 ```
+
+### Minimal 2-Step Run
+
+> All `demo-*` tokens below are non-production placeholders. Because `douyin-mcp-local` communicates via **stdio MCP JSON-RPC**, launch it from an MCP host (Claude Desktop, Cursor, Cherry Studio) or [MCP Inspector](#interactive-debugging-with-mcp-inspector) rather than typing raw commands into stdin.
+
+#### Option A: Offline Mock + Local Cloud (Zero Douyin Login Needed)
+
+1. **Terminal 1 — Start `douyin-mcp-cloud`:**
+
+**Windows (PowerShell):**
+```powershell
+$env:DOUYIN_CLOUD_TOKENS = "demo-pro-key:pro,demo-free-key:free"
+cargo run -p douyin-mcp-cloud -- --bind 127.0.0.1:8787
+```
+
+**macOS / Linux (Bash):**
+```bash
+DOUYIN_CLOUD_TOKENS="demo-pro-key:pro,demo-free-key:free" \
+  cargo run -p douyin-mcp-cloud -- --bind 127.0.0.1:8787
+```
+
+2. **Terminal 2 — Start `douyin-mcp-local` with `mock-douyin-open-cli` (via MCP Inspector):**
+
+**Windows (PowerShell):**
+```powershell
+$env:DOUYIN_PRO_URL = "http://127.0.0.1:8787/mcp"
+$env:DOUYIN_PRO_TOKEN = "demo-pro-key"
+npx @modelcontextprotocol/inspector .\target\debug\douyin-mcp-local.exe `
+  --cli-path .\target\debug\mock-douyin-open-cli.exe `
+  --profile offline-demo `
+  --no-browser
+```
+
+**macOS / Linux (Bash):**
+```bash
+DOUYIN_PRO_URL="http://127.0.0.1:8787/mcp" \
+DOUYIN_PRO_TOKEN="demo-pro-key" \
+npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local \
+  --cli-path ./target/debug/mock-douyin-open-cli \
+  --profile offline-demo \
+  --no-browser
+```
+
+#### Option B: Live `douyin-open-cli` Local-Only (No Cloud Needed)
+
+1. Verify the official CLI is available:
+
+```bash
+douyin-open-cli --version
+# Expected: douyin-open-cli 1.0.12 (or newer)
+```
+
+2. Start `douyin-mcp-local` in read-only local-only mode (omit `--cloud-url` / `--cloud-token`):
+
+**Windows (PowerShell):**
+```powershell
+.\target\debug\douyin-mcp-local.exe --read-only
+# Or inspect interactively:
+npx @modelcontextprotocol/inspector .\target\debug\douyin-mcp-local.exe --read-only
+```
+
+**macOS / Linux (Bash):**
+```bash
+./target/debug/douyin-mcp-local --read-only
+# Or inspect interactively:
+npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --read-only
+```
+
+---
+
+## Local Development Startup
+
+For day-to-day Rust development without manually re-invoking prebuilt binaries, use a **two-terminal `cargo run` workflow**.
+
+> **Logging note**: Both `douyin-mcp-cloud` and `douyin-mcp-local` route `tracing` logs (`RUST_LOG=debug`) to **`stderr`**. On `douyin-mcp-local`, **`stdout` stays strictly reserved for stdio MCP JSON-RPC** frames so debug logging never corrupts the protocol stream.
+
+### Terminal 1: Start `douyin-mcp-cloud` with Debug Logs & Verify `/health`
+
+**Windows (PowerShell):**
+```powershell
+$env:RUST_LOG = "debug"
+$env:DOUYIN_CLOUD_TOKENS = "demo-pro-key:pro,demo-free-key:free"
+cargo run -p douyin-mcp-cloud -- --bind 127.0.0.1:8787
+
+# In another shell, verify health:
+Invoke-RestMethod -Uri "http://127.0.0.1:8787/health"
+```
+
+**macOS / Linux (Bash):**
+```bash
+RUST_LOG=debug \
+DOUYIN_CLOUD_TOKENS="demo-pro-key:pro,demo-free-key:free" \
+  cargo run -p douyin-mcp-cloud -- --bind 127.0.0.1:8787
+
+# In another shell, verify health:
+curl -fsS http://127.0.0.1:8787/health
+```
+
+### Terminal 2: Start `douyin-mcp-local` via `cargo run`
+
+Choose one of the three dev modes below:
+
+1. **Mock CLI dev mode** (build `mock-douyin-open-cli` first if you haven't run `cargo build --workspace`):
+
+**Windows (PowerShell):**
+```powershell
+cargo build -p douyin-mcp-local --bin mock-douyin-open-cli
+$env:RUST_LOG = "debug"
+cargo run -p douyin-mcp-local -- `
+  --cli-path .\target\debug\mock-douyin-open-cli.exe `
+  --profile dev-mock `
+  --no-browser `
+  --cloud-url http://127.0.0.1:8787/mcp `
+  --cloud-token demo-pro-key
+```
+
+**macOS / Linux (Bash):**
+```bash
+cargo build -p douyin-mcp-local --bin mock-douyin-open-cli
+RUST_LOG=debug cargo run -p douyin-mcp-local -- \
+  --cli-path ./target/debug/mock-douyin-open-cli \
+  --profile dev-mock \
+  --no-browser \
+  --cloud-url http://127.0.0.1:8787/mcp \
+  --cloud-token demo-pro-key
+```
+
+2. **Live `douyin-open-cli` dev mode** (federated with Terminal 1 cloud):
+
+**Windows (PowerShell):**
+```powershell
+$env:RUST_LOG = "debug"
+cargo run -p douyin-mcp-local -- `
+  --no-browser `
+  --cloud-url http://127.0.0.1:8787/mcp `
+  --cloud-token demo-pro-key
+```
+
+**macOS / Linux (Bash):**
+```bash
+RUST_LOG=debug cargo run -p douyin-mcp-local -- \
+  --no-browser \
+  --cloud-url http://127.0.0.1:8787/mcp \
+  --cloud-token demo-pro-key
+```
+
+3. **Local-only dev mode (no cloud)**:
+
+**Windows (PowerShell):**
+```powershell
+$env:RUST_LOG = "debug"
+cargo run -p douyin-mcp-local -- --read-only
+```
+
+**macOS / Linux (Bash):**
+```bash
+RUST_LOG=debug cargo run -p douyin-mcp-local -- --read-only
+```
+
+### Interactive Debugging with MCP Inspector
+
+Requires Node.js (`npx`). You can inspect either the built binary or `cargo run -q` directly:
+
+**Windows (PowerShell):**
+```powershell
+$env:RUST_LOG = "debug"
+$env:DOUYIN_PRO_URL = "http://127.0.0.1:8787/mcp"
+$env:DOUYIN_PRO_TOKEN = "demo-pro-key"
+npx @modelcontextprotocol/inspector .\target\debug\douyin-mcp-local.exe --no-browser
+# Or run via Cargo during active iteration:
+npx @modelcontextprotocol/inspector cargo run -q -p douyin-mcp-local -- --no-browser
+```
+
+**macOS / Linux (Bash):**
+```bash
+RUST_LOG=debug \
+DOUYIN_PRO_URL="http://127.0.0.1:8787/mcp" \
+DOUYIN_PRO_TOKEN="demo-pro-key" \
+npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --no-browser
+# Or run via Cargo during active iteration:
+RUST_LOG=debug DOUYIN_PRO_URL="http://127.0.0.1:8787/mcp" DOUYIN_PRO_TOKEN="demo-pro-key" \
+  npx @modelcontextprotocol/inspector cargo run -q -p douyin-mcp-local -- --no-browser
+```
+
+### Dev Verification Loop
+
+Run formatting, lint checks, full workspace tests, and targeted federation end-to-end tests before pushing:
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo test -p douyin-mcp-local --test e2e_federation
+```
+
+---
+
+## CLI Configuration
 
 ### `douyin-mcp-cloud` Flags & Environment Variables
 
