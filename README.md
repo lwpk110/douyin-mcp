@@ -175,6 +175,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+### Verified `douyin-open-cli 1.0.12` Protocol Notes
+
+- **Double-envelope OpenAPI JSON**: OpenAPI responses wrap business status and data inside an outer envelope (`{ "ok": true|false, "data": { "err_no": 0, "err_msg": "...", "log_id": "...", "data": { ... } }, "meta": { "schema_version": "1" } }`). `auth status` reports `data.logged_in`, `data.credential_status`, `data.missing_scopes`, `data.reauthorization_required`, and `data.requested_scopes`.
+- **Pagination via `Cursor` -> `--max-time` & `--count` range `1-30`**: Neither `video list` nor `user favorites` accepts `--cursor`. Both accept `--count` in `1..=30` and return a numeric `Cursor`; the next page forwards `Cursor` into `--max-time` (milliseconds for `video list`, microseconds for `user favorites`) while keeping explicit `max_time` taking precedence. Filtered items are reported via `FilterReason` (`filtered_reasons` map + `filtered_count`), and `user favorites` / `video list` items carry nested `ItemInfo.{BaseInfo, ShareInfo, StatisticsInfo}`.
+- **`video text --video-id` & 1.0.12 self-only scoping**: Transcript lookup invokes `douyin-open-cli video text --video-id <id>` (not `--item-id`). In `1.0.12`, `video text` is scoped to the authenticated user's own videos: querying another creator's video returns `ok: false` with `data.err_no=28001007` and `data.err_msg="只能查自己的视频"`, which maps to `transcript_status: "restricted"` (while unavailable items map to `transcript_status: "missing"`), preserving `err_no`, `err_msg`, and `log_id`.
+
 ### Live `douyin-open-cli` Verification Steps
 
 1. Install official `douyin-open-cli` (`>= 1.0.12`) and verify `douyin-open-cli --version` succeeds.
@@ -183,7 +189,7 @@ cargo test --workspace
 4. Execute the live main flow in sequence:
    1. Call `douyin_status` — verify probed `cli_version`, `os_native_encrypted_store`, and `federation.connected`.
    2. Call `douyin_auth_login` — scan the returned MCP `ImageContent` QR PNG or open the ephemeral `http://127.0.0.1:<port>/login/<nonce>` URL, then confirm `douyin_auth_complete` finishes and shuts down the temporary server.
-   3. Call `douyin_video_list` (with ISO-8601 `min_time` / `max_time`) and `douyin_user_favorites`.
-   4. Call `douyin_video_breakdown` with a Douyin share copy or `item_id` to extract clean `spoken_text`, `frame_urls`, and `effective_char_count`.
+   3. Call `douyin_video_list` (with ISO-8601 `min_time` / `max_time`, `count` in `1-30`, and `cursor` forwarded as `--max-time`) and `douyin_user_favorites` (confirming `filtered_reasons` and `filtered_count`).
+   4. Call `douyin_video_breakdown` (or `douyin_video_text`) with a Douyin share copy or `item_id` to extract clean `spoken_text`, `frame_urls`, and `effective_char_count` (or confirm `transcript_status: "restricted"` on another creator's video in `1.0.12`).
    5. Call `douyin_snapshot_capture`, capture again later, and call `douyin_snapshot_diff` to inspect engagement deltas.
    6. Call `pro_list_skills` -> `pro_load_skill` -> `pro_analyze_breakdown` / `pro_get_custom_plan` using only sanitized metrics and clean spoken text.

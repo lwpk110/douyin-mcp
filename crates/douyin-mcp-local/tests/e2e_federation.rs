@@ -254,7 +254,7 @@ async fn full_federated_stdio_main_flow() -> anyhow::Result<()> {
     let login_again_json: Value = serde_json::from_str(first_text(&login_again))?;
     assert_eq!(login_again_json["authenticated"], true);
 
-    // 3. douyin_video_list (ISO-8601 + Unix seconds -> milliseconds).
+    // 3. douyin_video_list (ISO-8601 + Unix seconds -> milliseconds, nested ItemInfo, FilterReason, Cursor -> --max-time).
     let list_res = client
         .call_tool(
             CallToolRequestParams::new("douyin_video_list").with_arguments(to_args(json!({
@@ -267,9 +267,43 @@ async fn full_federated_stdio_main_flow() -> anyhow::Result<()> {
     assert_ne!(list_res.is_error, Some(true));
     let video_list: VideoListResult = serde_json::from_str(first_text(&list_res))?;
     assert_eq!(video_list.items.len(), 2);
-    assert_eq!(video_list.cursor.as_deref(), Some("10"));
+    assert_eq!(video_list.items[0].aweme_id, "7400000000000001001");
+    assert_eq!(
+        video_list.items[0].share_url.as_deref(),
+        Some("https://www.douyin.com/video/7400000000000001001")
+    );
+    assert_eq!(video_list.items[0].stats.digg_count, 1200);
+    assert_eq!(video_list.cursor.as_deref(), Some("1767225600000"));
+    assert!(video_list.has_more);
+    assert_eq!(video_list.filtered_count, 1);
+    assert_eq!(
+        video_list
+            .filtered_reasons
+            .get("7400000000000001099")
+            .map(String::as_str),
+        Some("private_or_self_visible_only")
+    );
+    assert_eq!(
+        video_list.log_id.as_deref(),
+        Some("mock_log_video_list_001")
+    );
 
-    // 3b. douyin_user_favorites (ISO-8601 -> microseconds, FilterReason reporting).
+    // Paginate video_list using previous Cursor -> --max-time.
+    let list_page2_res = client
+        .call_tool(
+            CallToolRequestParams::new("douyin_video_list").with_arguments(to_args(json!({
+                "cursor": video_list.cursor.as_deref().unwrap(),
+                "count": 10
+            }))),
+        )
+        .await?;
+    assert_ne!(list_page2_res.is_error, Some(true));
+    let video_list_page2: VideoListResult = serde_json::from_str(first_text(&list_page2_res))?;
+    assert_eq!(video_list_page2.items.len(), 1);
+    assert_eq!(video_list_page2.items[0].aweme_id, "7400000000000001000");
+    assert!(!video_list_page2.has_more);
+
+    // 3b. douyin_user_favorites (ISO-8601 -> microseconds, nested ItemInfo, FilterReason map, Cursor -> --max-time).
     let fav_res = client
         .call_tool(
             CallToolRequestParams::new("douyin_user_favorites").with_arguments(to_args(json!({
@@ -280,11 +314,40 @@ async fn full_federated_stdio_main_flow() -> anyhow::Result<()> {
         .await?;
     assert_ne!(fav_res.is_error, Some(true));
     let favs: VideoListResult = serde_json::from_str(first_text(&fav_res))?;
+    assert_eq!(favs.items.len(), 1);
+    assert_eq!(favs.items[0].aweme_id, "7400000000000002001");
+    assert_eq!(favs.items[0].desc, "高收藏知识拆解示例");
+    assert_eq!(
+        favs.items[0].share_url.as_deref(),
+        Some("https://www.douyin.com/video/7400000000000002001")
+    );
+    assert_eq!(favs.items[0].stats.digg_count, 3200);
+    assert_eq!(favs.items[0].stats.comment_count, 190);
+    assert_eq!(favs.items[0].stats.share_count, 410);
+    assert_eq!(favs.items[0].stats.collect_count, 980);
     assert_eq!(favs.filtered_count, 1);
     assert_eq!(
-        favs.items[1].filter_reason.as_deref(),
+        favs.filtered_reasons
+            .get("7400000000000002002")
+            .map(String::as_str),
         Some("private_or_unavailable")
     );
+    assert_eq!(favs.cursor.as_deref(), Some("1767200000000000"));
+    assert!(favs.has_more);
+
+    let fav_page2_res = client
+        .call_tool(
+            CallToolRequestParams::new("douyin_user_favorites").with_arguments(to_args(json!({
+                "cursor": favs.cursor.as_deref().unwrap(),
+                "count": 10
+            }))),
+        )
+        .await?;
+    assert_ne!(fav_page2_res.is_error, Some(true));
+    let favs_page2: VideoListResult = serde_json::from_str(first_text(&fav_page2_res))?;
+    assert_eq!(favs_page2.items.len(), 1);
+    assert_eq!(favs_page2.items[0].aweme_id, "7400000000000002000");
+    assert!(!favs_page2.has_more);
 
     // 4. douyin_resolve_share_link & douyin_video_breakdown.
     let share_copy = format!("6.42 复制打开抖音 http://{redirect_addr}/short-viral 看看");
@@ -327,6 +390,36 @@ async fn full_federated_stdio_main_flow() -> anyhow::Result<()> {
     );
     assert_eq!(missing_json["err_no"], 28001007);
     assert_eq!(missing_json["log_id"], "mock_log_missing_28001007");
+
+    // Self-only restricted transcript (28001007 "只能查自己的视频") via both breakdown and douyin_video_text.
+    let restricted_res = client
+        .call_tool(
+            CallToolRequestParams::new("douyin_video_breakdown")
+                .with_arguments(to_args(json!({ "input": "7400000000000008888" }))),
+        )
+        .await?;
+    let restricted_json: Value = serde_json::from_str(first_text(&restricted_res))?;
+    assert_eq!(
+        serde_json::from_value::<TranscriptStatus>(restricted_json["transcript_status"].clone())?,
+        TranscriptStatus::Restricted
+    );
+    assert_eq!(restricted_json["err_no"], 28001007);
+    assert_eq!(restricted_json["err_msg"], "只能查自己的视频");
+    assert_eq!(restricted_json["log_id"], "mock_log_restricted_28001007");
+
+    let text_restricted_res = client
+        .call_tool(
+            CallToolRequestParams::new("douyin_video_text")
+                .with_arguments(to_args(json!({ "item_id": "7400000000000008888" }))),
+        )
+        .await?;
+    let text_restricted_json: Value = serde_json::from_str(first_text(&text_restricted_res))?;
+    assert_eq!(text_restricted_json["transcript_status"], "restricted");
+    assert_eq!(text_restricted_json["err_msg"], "只能查自己的视频");
+    assert_eq!(
+        text_restricted_json["log_id"],
+        "mock_log_restricted_28001007"
+    );
 
     // 5. douyin_snapshot_capture x2 + douyin_snapshot_diff.
     let snap1_res = client

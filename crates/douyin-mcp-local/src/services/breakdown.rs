@@ -22,8 +22,9 @@ pub struct VideoBreakdownResult {
     pub log_id: Option<String>,
 }
 
-/// Resolve share copy/link or `item_id`, call `video text`, split spoken text from
-/// embedded frame/screenshot URLs, and compute effective char count.
+/// Resolve share copy/link or `item_id`, call `video text --video-id` (handling
+/// `TranscriptStatus::{Available, Missing, Restricted, Empty}`), split spoken text
+/// from embedded frame/screenshot URLs, and compute effective char count.
 pub async fn local_video_breakdown(
     runner: &CliRunner,
     item_id_or_share: &str,
@@ -134,5 +135,25 @@ mod tests {
                 .chars()
                 .count()
         );
+    }
+
+    #[test]
+    fn video_breakdown_result_serializes_restricted_status() {
+        let result = VideoBreakdownResult {
+            item_id: "7400000000000008888".to_string(),
+            share_resolution: None,
+            transcript_status: TranscriptStatus::Restricted,
+            spoken_text: String::new(),
+            frame_urls: Vec::new(),
+            effective_char_count: 0,
+            err_no: Some(28001007),
+            err_msg: Some("只能查自己的视频".to_string()),
+            log_id: Some("log_restricted_breakdown".to_string()),
+        };
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["transcript_status"], "restricted");
+        assert_eq!(value["err_no"], 28001007);
+        assert_eq!(value["err_msg"], "只能查自己的视频");
+        assert_eq!(value["log_id"], "log_restricted_breakdown");
     }
 }

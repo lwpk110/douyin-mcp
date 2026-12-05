@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 
 const CLI_VERSION: &str = "1.0.12";
 pub const MISSING_TEXT_ITEM_ID: &str = "7400000000000009999";
+pub const RESTRICTED_TEXT_ITEM_ID: &str = "7400000000000008888";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct MockState {
@@ -202,6 +203,91 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+fn has_flag_prefix(args: &[String], flag: &str) -> bool {
+    let prefix = format!("{flag}=");
+    args.iter().any(|a| a == flag || a.starts_with(&prefix))
+}
+
+fn validate_count_flag(rest: &[String]) {
+    if let Some(raw) = find_flag_value(rest, "--count") {
+        let valid = raw
+            .parse::<u32>()
+            .ok()
+            .is_some_and(|n| (1..=30).contains(&n));
+        if !valid {
+            eprintln!("invalid --count (expected 1-30): {raw}");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn openapi_envelope(ok: bool, err_no: i64, err_msg: &str, log_id: &str, data: Value) -> Value {
+    json!({
+        "ok": ok,
+        "data": {
+            "err_no": err_no,
+            "err_msg": err_msg,
+            "log_id": log_id,
+            "data": data
+        },
+        "meta": {
+            "schema_version": "1"
+        }
+    })
+}
+
+struct MockItemSpec<'a> {
+    id: i64,
+    create_time: i64,
+    desc: &'a str,
+    play_count: Option<u64>,
+    digg_count: u64,
+    comment_count: u64,
+    share_count: u64,
+    collect_count: u64,
+    include_related_user: bool,
+}
+
+fn nested_item_info(spec: MockItemSpec<'_>) -> Value {
+    let mut stats = serde_json::Map::new();
+    if let Some(plays) = spec.play_count {
+        stats.insert("PlayCount".to_string(), json!(plays));
+    }
+    stats.insert("CommentCountI64".to_string(), json!(spec.comment_count));
+    stats.insert("DiggCountI64".to_string(), json!(spec.digg_count));
+    stats.insert("ShareCountI64".to_string(), json!(spec.share_count));
+    stats.insert("CollectCount".to_string(), json!(spec.collect_count));
+
+    let mut obj = serde_json::Map::new();
+    obj.insert(
+        "ItemInfo".to_string(),
+        json!({
+            "BaseInfo": {
+                "Id": spec.id,
+                "CreateTime": spec.create_time,
+                "GroupId": spec.id,
+                "OpenUserId": "open_demo_8801",
+                "Desc": spec.desc,
+                "Caption": spec.desc,
+                "ItemTitle": spec.desc
+            },
+            "ShareInfo": {
+                "Url": format!("https://www.douyin.com/video/{}", spec.id)
+            },
+            "StatisticsInfo": Value::Object(stats)
+        }),
+    );
+    if spec.include_related_user {
+        obj.insert(
+            "RelatedUserInfo".to_string(),
+            json!({
+                "Nickname": "DouyinDemoCreator"
+            }),
+        );
+    }
+    Value::Object(obj)
+}
+
 fn main() {
     emit_optional_upgrade_warning();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -238,11 +324,35 @@ fn handle_auth(dir: &Path, rest: &[String]) {
     match rest.first().map(String::as_str) {
         Some("status") => {
             let authenticated = state.status == "success";
+            let credential_status = if authenticated {
+                "valid"
+            } else if state.status == "pending" {
+                "pending"
+            } else {
+                "credentials_missing"
+            };
+            let missing_scopes = if authenticated {
+                json!([])
+            } else {
+                json!(["user.video.list.info", "user.video.engagement.records"])
+            };
+            let requested_scopes = if authenticated {
+                json!(["user.video.list.info", "user.video.engagement.records"])
+            } else {
+                json!([])
+            };
             let out = json!({
+                "ok": true,
                 "err_no": 0,
                 "err_msg": "",
                 "log_id": "mock_log_auth_status_001",
                 "data": {
+                    "logged_in": authenticated,
+                    "credential_status": credential_status,
+                    "missing_scopes": missing_scopes,
+                    "reauthorization_required": !authenticated,
+                    "requested_scopes": requested_scopes,
+                    // Wave 1 keeps legacy status/authenticated aliases until Wave 2 merges Worker 1 auth/mod.rs.
                     "status": if authenticated { "authenticated" } else { &state.status },
                     "authenticated": authenticated,
                     "account_name": if authenticated { Value::String(state.account_name) } else { Value::Null },
@@ -251,6 +361,9 @@ fn handle_auth(dir: &Path, rest: &[String]) {
                     // Dummy secret fields to verify douyin-mcp-local strips them everywhere.
                     "access_token": "mock_secret_access_token_never_leak",
                     "refresh_token": "mock_secret_refresh_token_never_leak"
+                },
+                "meta": {
+                    "schema_version": "1"
                 }
             });
             println!("{out}");
@@ -348,6 +461,13 @@ fn handle_auth(dir: &Path, rest: &[String]) {
 fn handle_video(dir: &Path, rest: &[String]) {
     match rest.first().map(String::as_str) {
         Some("list") => {
+            if has_flag_prefix(rest, "--cursor") {
+                eprintln!("unknown flag '--cursor': video list paginates via --max-time");
+                std::process::exit(2);
+            }
+            validate_count_flag(rest);
+
+            let mut max_time_ms: Option<i64> = None;
             for flag in ["--min-time", "--max-time"] {
                 if let Some(raw) = find_flag_value(rest, flag) {
                     let parsed = raw.parse::<i64>().unwrap_or(0);
@@ -356,7 +476,35 @@ fn handle_video(dir: &Path, rest: &[String]) {
                         eprintln!("invalid millisecond timestamp for {flag}: {raw}");
                         std::process::exit(2);
                     }
+                    if flag == "--max-time" {
+                        max_time_ms = Some(parsed);
+                    }
                 }
+            }
+
+            if max_time_ms.is_some_and(|ts| ts <= 1_767_225_600_000) {
+                let page2 = json!({
+                    "Cursor": 1767139200000_i64,
+                    "HasMore": false,
+                    "ItemIds": [7400000000000001000_i64],
+                    "AwemeList": [
+                        nested_item_info(MockItemSpec {
+                            id: 7400000000000001000,
+                            create_time: 1767139200,
+                            desc: "第二页历史作品：脚本拆解与剪辑节奏",
+                            play_count: Some(7400),
+                            digg_count: 410,
+                            comment_count: 31,
+                            share_count: 52,
+                            collect_count: 140,
+                            include_related_user: false,
+                        })
+                    ],
+                    "FilterReason": {}
+                });
+                let out = openapi_envelope(true, 0, "success", "mock_log_video_list_002", page2);
+                println!("{out}");
+                return;
             }
 
             // Advance engagement step whenever snapshot_step2.flag exists or env requests auto-step.
@@ -371,84 +519,111 @@ fn handle_video(dir: &Path, rest: &[String]) {
                 save_state(dir, &state);
             }
 
+            let mut item_ids = vec![7400000000000001001_i64, 7400000000000001002_i64];
             let mut list = vec![
-                json!({
-                    "aweme_id": "7400000000000001001",
-                    "desc": "前3秒如何用反常识钩子拉高完播率 #效率工具",
-                    "create_time": 1767225600,
-                    "share_url": "https://www.douyin.com/video/7400000000000001001",
-                    "stats": {
-                        "play_count": if step >= 2 { 25000 } else { 18000 },
-                        "digg_count": if step >= 2 { 1500 } else { 1200 },
-                        "comment_count": if step >= 2 { 120 } else { 85 },
-                        "share_count": if step >= 2 { 210 } else { 150 },
-                        "collect_count": if step >= 2 { 380 } else { 290 }
-                    }
+                nested_item_info(MockItemSpec {
+                    id: 7400000000000001001,
+                    create_time: 1767225600,
+                    desc: "前3秒如何用反常识钩子拉高完播率 #效率工具",
+                    play_count: Some(if step >= 2 { 25000 } else { 18000 }),
+                    digg_count: if step >= 2 { 1500 } else { 1200 },
+                    comment_count: if step >= 2 { 120 } else { 85 },
+                    share_count: if step >= 2 { 210 } else { 150 },
+                    collect_count: if step >= 2 { 380 } else { 290 },
+                    include_related_user: false,
                 }),
-                json!({
-                    "aweme_id": "7400000000000001002",
-                    "desc": "本地部署工作流 3 分钟上手模板",
-                    "create_time": 1767312000,
-                    "share_url": "https://www.douyin.com/video/7400000000000001002",
-                    "stats": {
-                        "play_count": if step >= 2 { 11200 } else { 9800 },
-                        "digg_count": if step >= 2 { 640 } else { 610 },
-                        "comment_count": if step >= 2 { 44 } else { 40 },
-                        "share_count": if step >= 2 { 75 } else { 70 },
-                        "collect_count": if step >= 2 { 195 } else { 180 }
-                    }
+                nested_item_info(MockItemSpec {
+                    id: 7400000000000001002,
+                    create_time: 1767312000,
+                    desc: "本地部署工作流 3 分钟上手模板",
+                    play_count: Some(if step >= 2 { 11200 } else { 9800 }),
+                    digg_count: if step >= 2 { 640 } else { 610 },
+                    comment_count: if step >= 2 { 44 } else { 40 },
+                    share_count: if step >= 2 { 75 } else { 70 },
+                    collect_count: if step >= 2 { 195 } else { 180 },
+                    include_related_user: false,
                 }),
             ];
 
             if step >= 2 {
-                list.push(json!({
-                    "aweme_id": "7400000000000001003",
-                    "desc": "新发布：复盘模板自动出图实测",
-                    "create_time": 1767398400,
-                    "share_url": "https://www.douyin.com/video/7400000000000001003",
-                    "stats": {
-                        "play_count": 4200,
-                        "digg_count": 320,
-                        "comment_count": 28,
-                        "share_count": 45,
-                        "collect_count": 110
-                    }
+                item_ids.push(7400000000000001003_i64);
+                list.push(nested_item_info(MockItemSpec {
+                    id: 7400000000000001003,
+                    create_time: 1767398400,
+                    desc: "新发布：复盘模板自动出图实测",
+                    play_count: Some(4200),
+                    digg_count: 320,
+                    comment_count: 28,
+                    share_count: 45,
+                    collect_count: 110,
+                    include_related_user: false,
                 }));
             }
+            item_ids.push(7400000000000001099_i64);
 
-            let out = json!({
-                "err_no": 0,
-                "err_msg": "",
-                "log_id": "mock_log_video_list_001",
-                "data": {
-                    "cursor": "10",
-                    "has_more": false,
-                    "list": list
-                }
-            });
+            let out = openapi_envelope(
+                true,
+                0,
+                "success",
+                "mock_log_video_list_001",
+                json!({
+                    "Cursor": 1767225600000_i64,
+                    "HasMore": true,
+                    "ItemIds": item_ids,
+                    "AwemeList": list,
+                    "FilterReason": {
+                        "7400000000000001099": "private_or_self_visible_only"
+                    }
+                }),
+            );
             println!("{out}");
         }
         Some("text") => {
-            let item_id = find_flag_value(rest, "--item-id").unwrap_or("");
-            if item_id == MISSING_TEXT_ITEM_ID {
-                let out = json!({
-                    "err_no": 28001007,
-                    "err_msg": "item_id not available",
-                    "log_id": "mock_log_missing_28001007",
-                    "data": {}
-                });
+            if has_flag_prefix(rest, "--item-id") {
+                eprintln!("unknown flag '--item-id': use --video-id");
+                std::process::exit(2);
+            }
+            let Some(video_id) = find_flag_value(rest, "--video-id")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                eprintln!("video text requires --video-id <int>");
+                std::process::exit(2);
+            };
+            if video_id == MISSING_TEXT_ITEM_ID {
+                let out = openapi_envelope(
+                    false,
+                    28001007,
+                    "item_id not available",
+                    "mock_log_missing_28001007",
+                    json!({}),
+                );
                 println!("{out}");
+                // Wave 1 keeps exit(0) until Wave 2 merges Worker 1 runner.rs; Wave 2 flips to exit(1).
                 return;
             }
-            let out = json!({
-                "err_no": 0,
-                "err_msg": "",
-                "log_id": "mock_log_video_text_001",
-                "data": {
-                    "item_id": item_id,
+            if video_id == RESTRICTED_TEXT_ITEM_ID {
+                let out = openapi_envelope(
+                    false,
+                    28001007,
+                    "只能查自己的视频",
+                    "mock_log_restricted_28001007",
+                    json!({}),
+                );
+                println!("{out}");
+                // Wave 1 keeps exit(0) until Wave 2 merges Worker 1 runner.rs; Wave 2 flips to exit(1).
+                return;
+            }
+            let out = openapi_envelope(
+                true,
+                0,
+                "success",
+                "mock_log_video_text_001",
+                json!({
+                    "item_id": video_id,
                     "high_quality_text": "90% 做效率工具的朋友都忽略了这个前3秒动作！\n![frame1](https://cdn.example.com/frames/f1.png)\n第一步先把结果甩出来，第二步给出可直接抄走的模板。\nhttps://cdn.example.com/frames/f2.jpg\n第三步在评论区收集真实痛点并引导收藏。"
-                }
-            });
+                }),
+            );
             println!("{out}");
         }
         _ => {
@@ -461,6 +636,13 @@ fn handle_video(dir: &Path, rest: &[String]) {
 fn handle_user(rest: &[String]) {
     match rest.first().map(String::as_str) {
         Some("favorites") => {
+            if has_flag_prefix(rest, "--cursor") {
+                eprintln!("unknown flag '--cursor': user favorites paginates via --max-time");
+                std::process::exit(2);
+            }
+            validate_count_flag(rest);
+
+            let mut max_time_us: Option<i64> = None;
             for flag in ["--min-time", "--max-time"] {
                 if let Some(raw) = find_flag_value(rest, flag) {
                     let parsed = raw.parse::<i64>().unwrap_or(0);
@@ -469,43 +651,65 @@ fn handle_user(rest: &[String]) {
                         eprintln!("invalid microsecond timestamp for {flag}: {raw}");
                         std::process::exit(2);
                     }
+                    if flag == "--max-time" {
+                        max_time_us = Some(parsed);
+                    }
                 }
             }
 
-            let out = json!({
-                "err_no": 0,
-                "err_msg": "",
-                "log_id": "mock_log_user_favorites_001",
-                "data": {
-                    "cursor": "2",
-                    "has_more": false,
-                    "list": [
-                        {
-                            "aweme_id": "7400000000000002001",
-                            "desc": "高收藏知识拆解示例",
-                            "create_time": 1767200000,
-                            "stats": {
-                                "digg_count": 3200,
-                                "comment_count": 190,
-                                "share_count": 410,
-                                "collect_count": 980
-                            }
-                        },
-                        {
-                            "aweme_id": "7400000000000002002",
-                            "desc": "已设为私密的作品",
-                            "create_time": 1767203600,
-                            "FilterReason": "private_or_unavailable",
-                            "stats": {
-                                "digg_count": 0,
-                                "comment_count": 0,
-                                "share_count": 0,
-                                "collect_count": 0
-                            }
-                        }
-                    ]
-                }
-            });
+            if max_time_us.is_some_and(|ts| ts <= 1_767_200_000_000_000) {
+                let page2 = json!({
+                    "Cursor": 1767113600000000_i64,
+                    "HasMore": false,
+                    "ItemIds": [7400000000000002000_i64],
+                    "Items": [
+                        nested_item_info(MockItemSpec {
+                            id: 7400000000000002000,
+                            create_time: 1767113600,
+                            desc: "第二页收藏视频示例",
+                            play_count: None,
+                            digg_count: 1450,
+                            comment_count: 88,
+                            share_count: 120,
+                            collect_count: 430,
+                            include_related_user: true,
+                        })
+                    ],
+                    "FilterReason": {}
+                });
+                let out =
+                    openapi_envelope(true, 0, "success", "mock_log_user_favorites_002", page2);
+                println!("{out}");
+                return;
+            }
+
+            let out = openapi_envelope(
+                true,
+                0,
+                "success",
+                "mock_log_user_favorites_001",
+                json!({
+                    "Cursor": 1767200000000000_i64,
+                    "HasMore": true,
+                    "ItemIds": [7400000000000002001_i64, 7400000000000002002_i64],
+                    "Items": [
+                        nested_item_info(MockItemSpec {
+                            id: 7400000000000002001,
+                            create_time: 1767200000,
+                            desc: "高收藏知识拆解示例",
+                            play_count: None,
+                            digg_count: 3200,
+                            comment_count: 190,
+                            share_count: 410,
+                            collect_count: 980,
+                            include_related_user: true,
+                        })
+                    ],
+                    "FilterReason": {
+                        "7400000000000002002": "private_or_unavailable"
+                    }
+                }),
+            );
             println!("{out}");
         }
         _ => {
