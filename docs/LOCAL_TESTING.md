@@ -1,5 +1,7 @@
 # Local Testing Guide
 
+English | [简体中文](LOCAL_TESTING.zh-CN.md)
+
 This guide covers all three ways to run and verify `douyin-mcp` locally on **Windows (PowerShell)** and **macOS / Linux (Bash)**:
 
 1. **Mode 1 — Offline testing** with `mock-douyin-open-cli` + local `douyin-mcp-cloud`

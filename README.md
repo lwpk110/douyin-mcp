@@ -1,5 +1,7 @@
 # douyin-mcp
 
+English | [简体中文](README.zh-CN.md)
+
 Rust federated Model Context Protocol (MCP) workspace for the official Douyin CLI (`douyin-open-cli 1.0.12+`), pairing a **local stdio official bridge** (`douyin-mcp-local`) with a **remote VPS value-add Streamable HTTP server** (`douyin-mcp-cloud`).
 
 ---
