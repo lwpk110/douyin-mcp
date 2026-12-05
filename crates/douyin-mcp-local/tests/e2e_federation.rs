@@ -178,6 +178,12 @@ async fn full_federated_stdio_main_flow() -> anyhow::Result<()> {
         "os_native_encrypted_store"
     );
     assert_eq!(status_json["federation"]["connected"], true);
+    assert_eq!(status_json["auth"]["authenticated"], false);
+    assert_eq!(
+        status_json["auth"]["credential_status"],
+        "credentials_missing"
+    );
+    assert_eq!(status_json["auth"]["reauthorization_required"], true);
 
     // 2. douyin_auth_login -> PNG ImageContent + live ephemeral HTTP QR page -> complete -> shutdown.
     let login_res = client
@@ -253,6 +259,29 @@ async fn full_federated_stdio_main_flow() -> anyhow::Result<()> {
     assert!(login_again.content.iter().all(|c| c.as_image().is_none()));
     let login_again_json: Value = serde_json::from_str(first_text(&login_again))?;
     assert_eq!(login_again_json["authenticated"], true);
+
+    // Verify douyin_status against strict 1.0.12 authenticated output (and secret stripping).
+    let authed_status_res = client
+        .call_tool(CallToolRequestParams::new("douyin_status"))
+        .await?;
+    let authed_status_text = first_text(&authed_status_res);
+    assert!(!authed_status_text.contains("mock_secret_access_token_never_leak"));
+    assert!(!authed_status_text.contains("mock_secret_refresh_token_never_leak"));
+    let authed_status_json: Value = serde_json::from_str(authed_status_text)?;
+    assert_eq!(authed_status_json["auth"]["authenticated"], true);
+    assert_eq!(authed_status_json["auth"]["status"], "valid");
+    assert_eq!(authed_status_json["auth"]["credential_status"], "valid");
+    assert_eq!(
+        authed_status_json["auth"]["reauthorization_required"],
+        false
+    );
+    assert!(
+        authed_status_json["auth"]["requested_scopes_count"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert_eq!(authed_status_json["auth"]["open_id"], "open_demo_8801");
 
     // 3. douyin_video_list (ISO-8601 + Unix seconds -> milliseconds, nested ItemInfo, FilterReason, Cursor -> --max-time).
     let list_res = client
@@ -376,19 +405,21 @@ async fn full_federated_stdio_main_flow() -> anyhow::Result<()> {
     assert_eq!(breakdown_json["frame_urls"].as_array().unwrap().len(), 2);
     assert!(breakdown_json["effective_char_count"].as_u64().unwrap() > 20);
 
-    // Missing transcript (28001007) fallback.
+    // Missing transcript (28001007) fallback (exit(1) with structured JSON envelope must NOT fail tool).
     let missing_res = client
         .call_tool(
             CallToolRequestParams::new("douyin_video_breakdown")
                 .with_arguments(to_args(json!({ "input": "7400000000000009999" }))),
         )
         .await?;
+    assert_ne!(missing_res.is_error, Some(true));
     let missing_json: Value = serde_json::from_str(first_text(&missing_res))?;
     assert_eq!(
         serde_json::from_value::<TranscriptStatus>(missing_json["transcript_status"].clone())?,
         TranscriptStatus::Missing
     );
     assert_eq!(missing_json["err_no"], 28001007);
+    assert_eq!(missing_json["err_msg"], "item_id not available");
     assert_eq!(missing_json["log_id"], "mock_log_missing_28001007");
 
     // Self-only restricted transcript (28001007 "只能查自己的视频") via both breakdown and douyin_video_text.
@@ -398,6 +429,7 @@ async fn full_federated_stdio_main_flow() -> anyhow::Result<()> {
                 .with_arguments(to_args(json!({ "input": "7400000000000008888" }))),
         )
         .await?;
+    assert_ne!(restricted_res.is_error, Some(true));
     let restricted_json: Value = serde_json::from_str(first_text(&restricted_res))?;
     assert_eq!(
         serde_json::from_value::<TranscriptStatus>(restricted_json["transcript_status"].clone())?,
@@ -413,8 +445,10 @@ async fn full_federated_stdio_main_flow() -> anyhow::Result<()> {
                 .with_arguments(to_args(json!({ "item_id": "7400000000000008888" }))),
         )
         .await?;
+    assert_ne!(text_restricted_res.is_error, Some(true));
     let text_restricted_json: Value = serde_json::from_str(first_text(&text_restricted_res))?;
     assert_eq!(text_restricted_json["transcript_status"], "restricted");
+    assert_eq!(text_restricted_json["err_no"], 28001007);
     assert_eq!(text_restricted_json["err_msg"], "只能查自己的视频");
     assert_eq!(
         text_restricted_json["log_id"],
@@ -769,7 +803,86 @@ async fn background_auth_poller_auto_completes_and_shuts_down_http_server() -> a
         .await?;
     let status_json: Value = serde_json::from_str(first_text(&status_res))?;
     assert_eq!(status_json["auth"]["authenticated"], true);
+    assert_eq!(status_json["auth"]["status"], "valid");
+    assert_eq!(status_json["auth"]["credential_status"], "valid");
+    assert_eq!(status_json["auth"]["reauthorization_required"], false);
+    assert!(
+        status_json["auth"]["requested_scopes_count"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
 
     let _ = client.cancel().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn mock_cli_enforces_strict_1_0_12_protocol() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cli_state_dir = temp.path().join("strict-cli-state");
+    std::fs::create_dir_all(&cli_state_dir)?;
+
+    let status_out = tokio::process::Command::new(mock_cli_bin())
+        .args(["auth", "status"])
+        .env("MOCK_CLI_STATE_DIR", &cli_state_dir)
+        .env_remove("DOUYIN_OPEN_CLI_AUTH_DIR")
+        .output()
+        .await?;
+    assert_eq!(status_out.status.code(), Some(0));
+    let status_json: Value = serde_json::from_slice(&status_out.stdout)?;
+    assert_eq!(status_json["ok"], true);
+    assert_eq!(status_json["meta"]["schema_version"], "1");
+    assert!(status_json.get("err_no").is_none());
+    assert!(status_json.get("err_msg").is_none());
+    assert!(status_json.get("log_id").is_none());
+    let data = status_json["data"].as_object().expect("auth status data");
+    assert!(data.get("status").is_none());
+    assert!(data.get("authenticated").is_none());
+    assert!(data.get("account_name").is_none());
+    assert_eq!(data["logged_in"], false);
+    assert_eq!(data["credential_status"], "credentials_missing");
+    assert_eq!(data["reauthorization_required"], true);
+    assert_eq!(data["open_id"], "");
+    assert_eq!(data["expires_at"], "");
+    assert!(data["missing_scopes"].is_array());
+    assert!(data["requested_scopes"].is_array());
+
+    for (video_id, expected_msg, expected_log_id) in [
+        (
+            "7400000000000009999",
+            "item_id not available",
+            "mock_log_missing_28001007",
+        ),
+        (
+            "7400000000000008888",
+            "只能查自己的视频",
+            "mock_log_restricted_28001007",
+        ),
+    ] {
+        let out = tokio::process::Command::new(mock_cli_bin())
+            .args(["video", "text", "--video-id", video_id])
+            .env("MOCK_CLI_STATE_DIR", &cli_state_dir)
+            .env_remove("DOUYIN_OPEN_CLI_AUTH_DIR")
+            .output()
+            .await?;
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "28001007 for {video_id} must exit with code 1"
+        );
+        let err_json: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(err_json["ok"], false);
+        assert_eq!(err_json["data"]["err_no"], 28001007);
+        assert_eq!(err_json["data"]["err_msg"], expected_msg);
+        assert_eq!(err_json["data"]["log_id"], expected_log_id);
+        assert_eq!(err_json["error"]["code"], "OPENAPI_ERROR");
+        assert_eq!(err_json["error"]["message"], expected_msg);
+        assert_eq!(err_json["error"]["retryable"], false);
+        assert_eq!(err_json["error"]["http_status"], 400);
+        assert_eq!(err_json["error"]["log_id"], expected_log_id);
+        assert_eq!(err_json["meta"]["schema_version"], "1");
+    }
+
     Ok(())
 }

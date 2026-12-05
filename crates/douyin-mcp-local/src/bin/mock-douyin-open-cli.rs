@@ -236,6 +236,27 @@ fn openapi_envelope(ok: bool, err_no: i64, err_msg: &str, log_id: &str, data: Va
     })
 }
 
+fn openapi_error_envelope(err_no: i64, err_msg: &str, log_id: &str) -> Value {
+    json!({
+        "ok": false,
+        "data": {
+            "err_msg": err_msg,
+            "err_no": err_no,
+            "log_id": log_id
+        },
+        "error": {
+            "code": "OPENAPI_ERROR",
+            "message": err_msg,
+            "retryable": false,
+            "http_status": 400,
+            "log_id": log_id
+        },
+        "meta": {
+            "schema_version": "1"
+        }
+    })
+}
+
 struct MockItemSpec<'a> {
     id: i64,
     create_time: i64,
@@ -343,21 +364,14 @@ fn handle_auth(dir: &Path, rest: &[String]) {
             };
             let out = json!({
                 "ok": true,
-                "err_no": 0,
-                "err_msg": "",
-                "log_id": "mock_log_auth_status_001",
                 "data": {
                     "logged_in": authenticated,
                     "credential_status": credential_status,
+                    "expires_at": if authenticated { "2027-01-01T00:00:00Z" } else { "" },
                     "missing_scopes": missing_scopes,
+                    "open_id": if authenticated { state.open_id.as_str() } else { "" },
                     "reauthorization_required": !authenticated,
                     "requested_scopes": requested_scopes,
-                    // Wave 1 keeps legacy status/authenticated aliases until Wave 2 merges Worker 1 auth/mod.rs.
-                    "status": if authenticated { "authenticated" } else { &state.status },
-                    "authenticated": authenticated,
-                    "account_name": if authenticated { Value::String(state.account_name) } else { Value::Null },
-                    "open_id": if authenticated { Value::String(state.open_id) } else { Value::Null },
-                    "expires_at": "2027-01-01T00:00:00Z",
                     // Dummy secret fields to verify douyin-mcp-local strips them everywhere.
                     "access_token": "mock_secret_access_token_never_leak",
                     "refresh_token": "mock_secret_refresh_token_never_leak"
@@ -591,28 +605,22 @@ fn handle_video(dir: &Path, rest: &[String]) {
                 std::process::exit(2);
             };
             if video_id == MISSING_TEXT_ITEM_ID {
-                let out = openapi_envelope(
-                    false,
+                let out = openapi_error_envelope(
                     28001007,
                     "item_id not available",
                     "mock_log_missing_28001007",
-                    json!({}),
                 );
                 println!("{out}");
-                // Wave 1 keeps exit(0) until Wave 2 merges Worker 1 runner.rs; Wave 2 flips to exit(1).
-                return;
+                std::process::exit(1);
             }
             if video_id == RESTRICTED_TEXT_ITEM_ID {
-                let out = openapi_envelope(
-                    false,
+                let out = openapi_error_envelope(
                     28001007,
                     "只能查自己的视频",
                     "mock_log_restricted_28001007",
-                    json!({}),
                 );
                 println!("{out}");
-                // Wave 1 keeps exit(0) until Wave 2 merges Worker 1 runner.rs; Wave 2 flips to exit(1).
-                return;
+                std::process::exit(1);
             }
             let out = openapi_envelope(
                 true,
