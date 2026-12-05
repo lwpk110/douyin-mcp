@@ -4,6 +4,8 @@ English | [简体中文](README.zh-CN.md)
 
 Rust federated Model Context Protocol (MCP) workspace for the official Douyin CLI (`douyin-open-cli 1.0.12+`), pairing a **local stdio official bridge** (`douyin-mcp-local`) with a **remote VPS value-add Streamable HTTP server** (`douyin-mcp-cloud`).
 
+> **User & Scenario Guide**: For full client integration steps and 6 real-world Douyin scenario playbooks, see [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) ([简体中文](docs/USAGE_GUIDE.zh-CN.md)).
+
 ---
 
 ## Federated Architecture
@@ -389,6 +391,8 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --no-browser
 ---
 
 ## Sample MCP Client Configurations
+
+> For step-by-step client integration instructions, Windows path escaping tips, MCP Inspector verification, and 6 real-world scenario playbooks, see [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) ([简体中文](docs/USAGE_GUIDE.zh-CN.md)).
 
 ### Claude Desktop (`claude_desktop_config.json`)
 
