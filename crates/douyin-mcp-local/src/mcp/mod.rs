@@ -42,18 +42,20 @@ pub struct VideoListParams {
     /// Start time filter (ISO-8601 string or Unix seconds); converted to milliseconds for CLI.
     #[serde(default)]
     pub min_time: Option<TimeInput>,
-    /// End time filter (ISO-8601 string or Unix seconds); converted to milliseconds for CLI.
+    /// End time filter (ISO-8601 string or Unix seconds); converted to milliseconds for CLI (takes precedence over cursor).
     #[serde(default)]
     pub max_time: Option<TimeInput>,
+    /// Previous page Cursor (millisecond timestamp) forwarded as `--max-time` when `max_time` is omitted.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// Maximum results per page (clamped to CLI supported range 1-30).
     #[serde(default)]
     pub count: Option<u32>,
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
 pub struct VideoTextParams {
-    /// Canonical numeric Douyin video item_id.
+    /// Canonical numeric Douyin video item_id passed via `video text --video-id`.
     pub item_id: String,
 }
 
@@ -62,11 +64,13 @@ pub struct UserFavoritesParams {
     /// Start time filter (ISO-8601 string or Unix seconds); converted to microseconds for CLI.
     #[serde(default)]
     pub min_time: Option<TimeInput>,
-    /// End time filter (ISO-8601 string or Unix seconds); converted to microseconds for CLI.
+    /// End time filter (ISO-8601 string or Unix seconds); converted to microseconds for CLI (takes precedence over cursor).
     #[serde(default)]
     pub max_time: Option<TimeInput>,
+    /// Previous page Cursor (microsecond timestamp) forwarded as `--max-time` when `max_time` is omitted.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// Maximum results per page (clamped to CLI supported range 1-30).
     #[serde(default)]
     pub count: Option<u32>,
 }
@@ -85,8 +89,10 @@ pub struct VideoBreakdownParams {
 
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 pub struct SnapshotCaptureParams {
+    /// Previous page Cursor (millisecond timestamp) forwarded as `--max-time`.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// Maximum results per page (clamped to CLI supported range 1-30).
     #[serde(default)]
     pub count: Option<u32>,
 }
@@ -267,7 +273,7 @@ impl LocalMcpServer {
 
     #[tool(
         name = "douyin_video_list",
-        description = "List creator videos via douyin-open-cli, converting ISO-8601 or Unix second min_time/max_time into milliseconds.",
+        description = "List creator videos via douyin-open-cli (count 1-30), converting ISO-8601 or Unix second min_time/max_time into milliseconds and mapping cursor to --max-time pagination.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn douyin_video_list(
@@ -290,7 +296,7 @@ impl LocalMcpServer {
 
     #[tool(
         name = "douyin_video_text",
-        description = "Fetch transcript text for an item_id, mapping err_no=28001007 to transcript_status='missing' while preserving log_id.",
+        description = "Fetch transcript text via video text --video-id, mapping err_no=28001007 to transcript_status='restricted' (self-only) or 'missing' while preserving log_id.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn douyin_video_text(
@@ -305,7 +311,7 @@ impl LocalMcpServer {
 
     #[tool(
         name = "douyin_user_favorites",
-        description = "Fetch user's public favorites, converting ISO-8601 or Unix second timestamps into microseconds and reporting filtered_count.",
+        description = "Fetch user's public favorites (count 1-30), converting ISO-8601 or Unix second timestamps into microseconds, mapping cursor to --max-time pagination, and reporting filtered_count/filtered_reasons.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn douyin_user_favorites(
@@ -346,7 +352,7 @@ impl LocalMcpServer {
 
     #[tool(
         name = "douyin_video_breakdown",
-        description = "Resolve share copy/link or item_id, fetch video transcript, split clean spoken text from embedded frame URLs, and compute effective char count.",
+        description = "Resolve share copy/link or item_id, fetch video transcript via video text --video-id (mapping err_no=28001007 to 'restricted' or 'missing'), split clean spoken text from embedded frame URLs, and compute effective char count.",
         annotations(read_only_hint = true, open_world_hint = true)
     )]
     async fn douyin_video_breakdown(

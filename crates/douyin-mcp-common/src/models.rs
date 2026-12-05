@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -229,6 +230,8 @@ pub struct VideoListResult {
     pub cursor: Option<String>,
     pub has_more: bool,
     pub filtered_count: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub filtered_reasons: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_id: Option<String>,
 }
@@ -239,6 +242,7 @@ pub struct VideoListResult {
 pub enum TranscriptStatus {
     Available,
     Missing,
+    Restricted,
     Empty,
 }
 
