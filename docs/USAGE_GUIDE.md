@@ -13,7 +13,8 @@ This guide is a practical manual for creators, operators, and MCP users getting 
 1. [Quickstart](#quickstart)
 2. [Client Integration Guide](#client-integration-guide)
 3. [6 Real-World Douyin Scenario Playbooks](#6-real-world-douyin-scenario-playbooks)
-4. [Best Practices & Privacy Boundary](#best-practices--privacy-boundary)
+4. [Self-Hosted Browser Video Publishing](#self-hosted-browser-video-publishing)
+5. [Best Practices & Privacy Boundary](#best-practices--privacy-boundary)
 
 ---
 
@@ -137,7 +138,7 @@ Ideal for trying the full toolset, validating client setups, or offline testing.
 
 | Flag / Env Var | Recommendation | Purpose |
 | :--- | :--- | :--- |
-| `--read-only` | **Recommended for daily analytics** | Hides and rejects `douyin_auth_logout` and `douyin_write_action`, preventing accidental logout or publish calls. Omit only when performing guarded writes or logging out. |
+| `--read-only` | **Recommended for daily analytics** | Hides and rejects write tools (`douyin_auth_logout`, `douyin_write_action`, `douyin_publish_video`, `douyin_publish_resume`, `douyin_publish_cancel`), preventing accidental logout or publish calls. `douyin_publish_status` remains available. Omit only when publishing or logging out. |
 | `--no-browser` | **Recommended** | Prevents `douyin_auth_login` from auto-launching your OS browser; instead scan the returned MCP `ImageContent` QR code or open the ephemeral `http://127.0.0.1:<port>/login/<nonce>` URL manually. |
 | Omit `--profile` (`DOUYIN_PROFILE`) | **Recommended for single-account use** | Keeps the **OS native encrypted credential store** (`os_native_encrypted_store`). Pass `--profile <name>` only when isolating multiple accounts or running offline mock demos (switches to `profile_auth_dir` with a plaintext warning). |
 | `DOUYIN_OPEN_CLI_BIN` (or `--cli-path`) | Set if CLI is outside default path | Explicit path to `douyin-open-cli`. Desktop GUI apps often do not inherit your interactive shell `PATH`, so setting an absolute path is safest. |
@@ -262,7 +263,7 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --read-only 
 ```
 
 **Verification Checklist:**
-1. Click **Connect**. The **Tools** tab should list 10 local tools under `--read-only` (or 12 without it), plus 4 `pro_*` tools when cloud federation is connected.
+1. Click **Connect**. The **Tools** tab should list 11 local tools under `--read-only` (or 16 without it), plus 4 `pro_*` tools when cloud federation is connected.
 2. The **Resources** tab should expose `douyin://capabilities` and `douyin://snapshots/latest`.
 3. The **Prompts** tab (when federated) should list `viral_breakdown_sop`, `account_review_sop`, `favorites_curation_sop`, and `enterprise_matrix_sop`.
 4. Run `douyin_status` (no arguments) and verify `federation.connected`, `credential_storage`, and `capabilities`.
@@ -425,6 +426,55 @@ Each scenario below includes a copy-pasteable **natural-language prompt**, the e
 
 ---
 
+## Self-Hosted Browser Video Publishing
+
+In addition to `douyin-open-cli` analytics, `douyin-mcp-local` includes a **self-hosted Rust CDP browser publish engine** (`crates/douyin-mcp-browser`, see [ADR-0001](adr/0001-self-hosted-browser-publish-bot.md)) that automates video uploads directly through Douyin Creator Center (`creator.douyin.com`) via **MCP tools** (`douyin_publish_video`, `douyin_publish_status`, `douyin_publish_resume`, `douyin_publish_cancel`) or **CLI subcommands** (`douyin-mcp-local publish start|status|resume|cancel`).
+
+### 1. Prerequisites & Headed-Only Chrome Policy
+
+- **Local Google Chrome or Chromium**: Auto-discovered across Linux (`/usr/bin/google-chrome`, `google-chrome-stable`, `chromium`, `chromium-browser`), macOS (`/Applications/Google Chrome.app`), and Windows (`Program Files` / `LocalAppData`), plus `PATH`.
+  - Override explicitly with `DOUYIN_CHROME_PATH` (or `DOUYIN_CHROME_BIN` / `CHROME_PATH`).
+- **Headed (visible window) mode is mandatory**: Per ADR-0001, `--headless` is strictly rejected. Keep an active desktop session so you can scan the Creator Center QR code on first run and resolve any risk-control CAPTCHA if prompted.
+- **Disable `--read-only` when publishing**: `--read-only` hides/rejects `douyin_publish_video`, `douyin_publish_resume`, `douyin_publish_cancel`, and write CLI subcommands (`publish start|resume|cancel`), while keeping `douyin_publish_status` / `publish status` available.
+
+### 2. First-Time QR Login Sniffing & Multi-Account Isolation
+
+- Each `--account-id` (or MCP `account_id`, defaults to `"default"`, `[a-zA-Z0-9_-]{1,64}`) gets an isolated Chrome `user-data-dir` under `<data-dir>/profiles/<account_id>` (`0700` on Unix) and a per-account serial execution lock.
+  - Different accounts (`account_a`, `account_b`) can publish concurrently; multiple jobs for the same `account_id` serialize automatically without corrupting the Chrome profile.
+- **First run**: When the profile is not yet logged in, the job transitions to `awaiting_auth` and opens Douyin Creator Center in the visible Chrome window. Scan the QR code with the Douyin app—the auth sniffer detects authentication automatically and continues uploading without restarting. Subsequent runs reuse the persistent Chrome profile.
+
+### 3. Optional `--cdp-endpoint` (Attach to an Existing Chrome)
+
+Instead of letting `douyin-mcp-local` launch Chrome, you can start Chrome yourself with remote debugging enabled and pass `--cdp-endpoint` (or MCP `cdp_endpoint`):
+
+```bash
+# Example: launch your own Chrome with remote debugging on localhost
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.douyin-chrome-profile"
+
+# Attach via CLI
+douyin-mcp-local publish start \
+  --account-id creator_main \
+  --video /path/to/demo.mp4 \
+  --title "Self-Hosted Browser Publish Demo" \
+  --caption "Uploaded via local CDP endpoint" \
+  --hashtag Rust --hashtag Douyin \
+  --visibility public \
+  --cdp-endpoint http://127.0.0.1:9222
+```
+
+### 4. Idempotency, Crash Recovery & Troubleshooting Diagnostics
+
+- **Idempotency deduplication**: Every submission computes a deterministic `idempotency_key` (or uses caller-supplied `--idempotency-key`) over `account_id + video SHA-256 + normalized title/caption/hashtags/visibility`. Re-submitting an identical active or `published` job returns the existing `job_id` (`deduplicated: true`) instead of double-publishing.
+- **Human intervention & safe resume**: If Douyin presents a slider/SMS risk-control check—or if the process restarts while a job is in flight—the job transitions safely to `needs_intervention` with actionable `intervention_guidance`. Resolve the prompt in the visible browser window, then run:
+  ```bash
+  douyin-mcp-local publish status --job-id <job_id>
+  douyin-mcp-local publish resume --job-id <job_id>
+  ```
+  For jobs paused or interrupted during `publishing` / `verifying`, `resume` checks `/creator-micro/content/manage` first and **never blindly double-clicks Publish**.
+- **Sanitized diagnostic bundles**: On `needs_intervention` or `failed`, a sanitized bundle (`screenshot.png`, `accessibility_summary.txt`, `step_trace.json`, `metadata.json`) is saved under `<data-dir>/diagnostics/<run_id>/` (`0700`/`0600` on Unix) with cookies, tokens, URL credentials, phone numbers, and verification codes stripped.
+
+---
+
 ## Best Practices & Privacy Boundary
 
 ### 1. Respect the `count` `1-30` Limit & Pagination Mapping
@@ -432,8 +482,8 @@ Each scenario below includes a copy-pasteable **natural-language prompt**, the e
 - The official CLI does not accept `--cursor`; `douyin-mcp-local` automatically forwards the returned `cursor` to `--max-time` (milliseconds for `video list`, microseconds for `user favorites`), while an explicit `max_time` always takes precedence.
 
 ### 2. Default to `--read-only` for Daily Operations
-- All analytics, QR login, transcript breakdown, snapshot tracking, and cloud SOP/plan tools work completely with `--read-only` enabled.
-- Keeping `--read-only` in your desktop client configs hides `douyin_auth_logout` and `douyin_write_action` so the model cannot accidentally log out or publish.
+- All analytics, QR login, transcript breakdown, snapshot tracking, publish job status queries, and cloud SOP/plan tools work completely with `--read-only` enabled.
+- Keeping `--read-only` in your desktop client configs hides `douyin_auth_logout`, `douyin_write_action`, `douyin_publish_video`, `douyin_publish_resume`, and `douyin_publish_cancel` so the model cannot accidentally log out or publish.
 
 ### 3. Local Token & Auth Storage Isolation
 - **Omit `--profile` for single-account use**: `douyin-open-cli` stores credentials in the **OS native encrypted store** (`credential_storage: "os_native_encrypted_store"` in `douyin_status`).

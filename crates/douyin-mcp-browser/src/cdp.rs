@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -22,7 +23,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::Url;
 
-use crate::diagnostics::sanitize_diagnostic_text;
+use crate::diagnostics::{sanitize_diagnostic_text, sanitize_url};
 use crate::driver::BrowserDriver;
 use crate::error::{BrowserError, BrowserResult};
 use crate::selectors::{order_candidates_layered, ResolvedElement, SelectorCandidate};
@@ -34,8 +35,37 @@ pub const DEFAULT_WINDOW_SIZE: (u32, u32) = (1366, 900);
 pub const DEFAULT_NAVIGATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Environment variable overrides for the Chrome/Chromium binary path.
+///
+/// Checked in order: `DOUYIN_CHROME_PATH` -> `DOUYIN_CHROME_BIN` -> `CHROME_PATH`.
+pub const ENV_CHROME_PATH: &str = "DOUYIN_CHROME_PATH";
 pub const ENV_CHROME_BIN: &str = "DOUYIN_CHROME_BIN";
 pub const ENV_CHROME_PATH_FALLBACK: &str = "CHROME_PATH";
+
+/// Target desktop platform used for cross-platform Chrome/Chromium discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPlatform {
+    Linux,
+    MacOs,
+    Windows,
+}
+
+impl HostPlatform {
+    /// Return the platform this binary was compiled for.
+    pub const fn current() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        {
+            Self::Linux
+        }
+    }
+}
 
 /// Minimal stealth script to suppress the `navigator.webdriver` automation marker.
 const STEALTH_INIT_SCRIPT: &str =
@@ -96,30 +126,50 @@ impl CdpConfig {
     }
 }
 
+/// Sanitize a CDP endpoint URL for safe logging and error messages.
+///
+/// Strips embedded userinfo (`user:pass@`), query parameters, and fragments so
+/// auth tokens or credentials can never leak into logs, errors, or diagnostics.
+pub fn sanitize_cdp_endpoint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        return sanitize_diagnostic_text(parsed.as_str());
+    }
+    sanitize_url(trimmed)
+}
+
 /// Validate a CDP endpoint URL (`ws://`, `wss://`, `http://`, or `https://`).
 pub fn validate_cdp_endpoint(raw: &str) -> BrowserResult<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(BrowserError::InvalidEndpoint(
-            "CDP endpoint must not be empty".to_string(),
+            "CDP endpoint must not be empty (expected e.g. http://127.0.0.1:9222 or ws://127.0.0.1:9222/devtools/browser/...)".to_string(),
         ));
     }
 
-    let url = Url::parse(trimmed)
-        .map_err(|e| BrowserError::InvalidEndpoint(format!("invalid URL '{trimmed}': {e}")))?;
+    let safe_display = sanitize_cdp_endpoint(trimmed);
+    let url = Url::parse(trimmed).map_err(|e| {
+        BrowserError::InvalidEndpoint(format!(
+            "invalid CDP endpoint URL '{safe_display}': {e}. Expected http(s):// or ws(s):// (e.g. http://127.0.0.1:9222)"
+        ))
+    })?;
 
     match url.scheme() {
         "ws" | "wss" | "http" | "https" => {}
         other => {
             return Err(BrowserError::InvalidEndpoint(format!(
-                "unsupported scheme '{other}'; expected ws, wss, http, or https"
+                "unsupported scheme '{other}' in CDP endpoint '{safe_display}'; expected ws, wss, http, or https"
             )));
         }
     }
 
     if url.host_str().is_none() {
         return Err(BrowserError::InvalidEndpoint(format!(
-            "CDP endpoint '{trimmed}' is missing a host"
+            "CDP endpoint '{safe_display}' is missing a host (expected e.g. http://127.0.0.1:9222)"
         )));
     }
 
@@ -161,15 +211,33 @@ pub fn build_launch_args(
 ///
 /// Search order:
 /// 1. Explicit `override_path` parameter (errors immediately if provided but missing).
-/// 2. `DOUYIN_CHROME_BIN` or `CHROME_PATH` environment variables.
+/// 2. `DOUYIN_CHROME_PATH`, `DOUYIN_CHROME_BIN`, or `CHROME_PATH` environment variables.
 /// 3. Platform-standard installation paths and `PATH` lookup.
 pub fn discover_chrome_binary(override_path: Option<&Path>) -> BrowserResult<PathBuf> {
+    discover_chrome_binary_with_lookup(
+        override_path,
+        |key| env::var(key).ok(),
+        env::var_os("PATH").as_deref(),
+        HostPlatform::current(),
+    )
+}
+
+/// Testable Chrome/Chromium binary discovery with injectable environment and platform.
+pub fn discover_chrome_binary_with_lookup<F>(
+    override_path: Option<&Path>,
+    env_lookup: F,
+    path_var: Option<&OsStr>,
+    platform: HostPlatform,
+) -> BrowserResult<PathBuf>
+where
+    F: Fn(&str) -> Option<String>,
+{
     if let Some(explicit) = override_path {
         return validate_executable_file(explicit, "explicit executable_path");
     }
 
-    for env_key in [ENV_CHROME_BIN, ENV_CHROME_PATH_FALLBACK] {
-        if let Ok(val) = env::var(env_key) {
+    for env_key in [ENV_CHROME_PATH, ENV_CHROME_BIN, ENV_CHROME_PATH_FALLBACK] {
+        if let Some(val) = env_lookup(env_key) {
             let trimmed = val.trim();
             if !trimmed.is_empty() {
                 return validate_executable_file(Path::new(trimmed), env_key);
@@ -177,18 +245,39 @@ pub fn discover_chrome_binary(override_path: Option<&Path>) -> BrowserResult<Pat
         }
     }
 
-    for candidate in platform_chrome_candidates() {
+    let home_dir = env_lookup("HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let program_files = env_lookup("PROGRAMFILES")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let program_files_x86 = env_lookup("PROGRAMFILES(X86)")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let local_app_data = env_lookup("LOCALAPPDATA")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+
+    for candidate in chrome_candidate_paths_for(
+        platform,
+        home_dir.as_deref(),
+        program_files.as_deref(),
+        program_files_x86.as_deref(),
+        local_app_data.as_deref(),
+    ) {
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
 
-    if let Some(found) = find_in_path(platform_chrome_names()) {
+    if let Some(found) = find_in_path_var(path_var, chrome_binary_names_for(platform)) {
         return Ok(found);
     }
 
     Err(BrowserError::ChromeNotFound(format!(
-        "could not locate Chrome or Chromium; install Chrome/Chromium or set {ENV_CHROME_BIN}"
+        "could not locate Chrome or Chromium in standard paths or PATH. \
+         Install Google Chrome or Chromium, set {ENV_CHROME_PATH} (or {ENV_CHROME_BIN}) to the browser executable, \
+         or attach to an already-running Chrome instance via --cdp-endpoint (e.g. http://127.0.0.1:9222)"
     )))
 }
 
@@ -196,58 +285,81 @@ fn validate_executable_file(path: &Path, source: &str) -> BrowserResult<PathBuf>
     if path.is_file() {
         Ok(path.to_path_buf())
     } else {
+        let safe_path = sanitize_diagnostic_text(&path.display().to_string());
         Err(BrowserError::ChromeNotFound(format!(
-            "{source} '{}' does not exist or is not a file",
-            path.display()
+            "{source} '{safe_path}' does not exist or is not a file. \
+             Verify the path or set {ENV_CHROME_PATH} to a valid Chrome/Chromium executable"
         )))
     }
 }
 
-fn platform_chrome_names() -> &'static [&'static str] {
-    #[cfg(target_os = "windows")]
-    {
-        &["chrome.exe", "msedge.exe", "chromium.exe"]
-    }
-    #[cfg(target_os = "macos")]
-    {
-        &["Google Chrome", "Chromium", "google-chrome", "chromium"]
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        &[
+/// Candidate Chrome/Chromium executable names searched on `PATH` for `platform`.
+pub fn chrome_binary_names_for(platform: HostPlatform) -> &'static [&'static str] {
+    match platform {
+        HostPlatform::Windows => &["chrome.exe", "chromium.exe", "msedge.exe"],
+        HostPlatform::MacOs => &["Google Chrome", "Chromium", "google-chrome", "chromium"],
+        HostPlatform::Linux => &[
             "google-chrome",
             "google-chrome-stable",
             "chromium",
             "chromium-browser",
-        ]
+            "microsoft-edge",
+        ],
     }
 }
 
-fn platform_chrome_candidates() -> Vec<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        vec![
-            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
-            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-        ]
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let mut out = Vec::new();
-        for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
-            if let Ok(base) = env::var(env_key) {
-                let base_path = PathBuf::from(base);
-                out.push(base_path.join(r"Google\Chrome\Application\chrome.exe"));
-                out.push(base_path.join(r"Chromium\Application\chrome.exe"));
-                out.push(base_path.join(r"Microsoft\Edge\Application\msedge.exe"));
+/// Standard Chrome/Chromium installation paths for `platform`.
+pub fn chrome_candidate_paths_for(
+    platform: HostPlatform,
+    home_dir: Option<&Path>,
+    program_files: Option<&Path>,
+    program_files_x86: Option<&Path>,
+    local_app_data: Option<&Path>,
+) -> Vec<PathBuf> {
+    match platform {
+        HostPlatform::MacOs => {
+            let mut out = vec![
+                PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+                PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+            ];
+            if let Some(home) = home_dir {
+                out.push(home.join("Applications/Google Chrome.app/Contents/MacOS/Google Chrome"));
+                out.push(home.join("Applications/Chromium.app/Contents/MacOS/Chromium"));
             }
+            out
         }
-        out
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        vec![
+        HostPlatform::Windows => {
+            let mut out = Vec::new();
+            for base in [program_files, program_files_x86, local_app_data]
+                .into_iter()
+                .flatten()
+            {
+                out.push(
+                    base.join("Google")
+                        .join("Chrome")
+                        .join("Application")
+                        .join("chrome.exe"),
+                );
+                out.push(base.join("Chromium").join("Application").join("chrome.exe"));
+                out.push(
+                    base.join("Microsoft")
+                        .join("Edge")
+                        .join("Application")
+                        .join("msedge.exe"),
+                );
+            }
+            if out.is_empty() {
+                out.push(PathBuf::from(
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                ));
+                out.push(PathBuf::from(
+                    r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+                ));
+            }
+            out
+        }
+        HostPlatform::Linux => vec![
             PathBuf::from("/usr/bin/google-chrome"),
             PathBuf::from("/usr/bin/google-chrome-stable"),
             PathBuf::from("/usr/bin/chromium"),
@@ -255,13 +367,16 @@ fn platform_chrome_candidates() -> Vec<PathBuf> {
             PathBuf::from("/snap/bin/chromium"),
             PathBuf::from("/usr/local/bin/google-chrome"),
             PathBuf::from("/usr/local/bin/chromium"),
-        ]
+            PathBuf::from("/opt/google/chrome/chrome"),
+            PathBuf::from("/opt/google/chrome/google-chrome"),
+            PathBuf::from("/usr/bin/microsoft-edge"),
+        ],
     }
 }
 
-fn find_in_path(names: &[&str]) -> Option<PathBuf> {
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
+fn find_in_path_var(path_var: Option<&OsStr>, names: &[&str]) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in env::split_paths(path_var) {
         for name in names {
             let candidate = dir.join(name);
             if candidate.is_file() {
@@ -320,17 +435,32 @@ impl CdpBrowserDriver {
 
                 let (browser, handler) = Browser::launch(browser_config)
                     .await
-                    .map_err(|e| BrowserError::LaunchFailed(e.to_string()))?;
+                    .map_err(|e| {
+                        BrowserError::LaunchFailed(format!(
+                            "{}. Ensure a desktop display session is available for headed Chrome or attach to an existing browser via --cdp-endpoint",
+                            sanitize_diagnostic_text(&e.to_string())
+                        ))
+                    })?;
 
                 (browser, handler, true)
             }
             BrowserLaunchMode::AttachEndpoint { endpoint } => {
+                // Ensure the pure-Rust `ring` CryptoProvider is installed before
+                // `chromiumoxide::Browser::connect` constructs its internal `reqwest` client.
+                #[allow(deprecated)]
+                let _ = rustls::crypto::ring::default_provider().install_default();
                 let url = validate_cdp_endpoint(&endpoint)?;
-                info!(endpoint = %url, "attaching to external CDP browser endpoint");
+                let safe_endpoint = sanitize_cdp_endpoint(url.as_str());
+                info!(endpoint = %safe_endpoint, "attaching to external CDP browser endpoint");
 
                 let (browser, handler) = Browser::connect(url.as_str())
                     .await
-                    .map_err(|e| BrowserError::AttachFailed(e.to_string()))?;
+                    .map_err(|e| {
+                        let clean_err = sanitize_diagnostic_text(&e.to_string());
+                        BrowserError::AttachFailed(format!(
+                            "unable to reach CDP endpoint '{safe_endpoint}': {clean_err}. Ensure Chrome is running with --remote-debugging-port (e.g. google-chrome --remote-debugging-port=9222) and the endpoint is reachable"
+                        ))
+                    })?;
 
                 (browser, handler, false)
             }
@@ -389,16 +519,16 @@ impl CdpBrowserDriver {
 impl BrowserDriver for CdpBrowserDriver {
     async fn goto(&self, url: &str) -> BrowserResult<()> {
         let page = self.active_page().await?;
-        let target = url.to_string();
+        let safe_target = sanitize_url(url);
         tokio::time::timeout(self.navigation_timeout, page.goto(url))
             .await
             .map_err(|_| BrowserError::NavigationFailed {
-                url: target.clone(),
+                url: safe_target.clone(),
                 message: format!("timed out after {}s", self.navigation_timeout.as_secs()),
             })?
             .map_err(|e| BrowserError::NavigationFailed {
-                url: target,
-                message: e.to_string(),
+                url: safe_target,
+                message: sanitize_diagnostic_text(&e.to_string()),
             })?;
         Ok(())
     }

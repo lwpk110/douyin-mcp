@@ -13,7 +13,8 @@
 1. [快速开始（Quickstart）](#快速开始quickstart)
 2. [如何接入这款工具（客户端接入指南）](#如何接入这款工具客户端接入指南)
 3. [六大抖音实战操作场景](#六大抖音实战操作场景)
-4. [日常避坑与隐私边界](#日常避坑与隐私边界)
+4. [自托管浏览器视频发布](#自托管浏览器视频发布)
+5. [日常避坑与隐私边界](#日常避坑与隐私边界)
 
 ---
 
@@ -137,7 +138,7 @@ cargo build --workspace
 
 | 参数 / 环境变量 | 建议用法 | 说明 |
 | :--- | :--- | :--- |
-| `--read-only` | **日常分析强烈推荐开启** | 隐藏并拒绝 `douyin_auth_logout` 与 `douyin_write_action`，彻底杜绝误删登录态或误发布风险。仅在需要执行受保护发布或退出登录时移除。 |
+| `--read-only` | **日常分析强烈推荐开启** | 隐藏并拒绝所有写工具（`douyin_auth_logout`、`douyin_write_action`、`douyin_publish_video`、`douyin_publish_resume`、`douyin_publish_cancel`），保留只读 `douyin_publish_status`。仅在需要发布或退出登录时移除。 |
 | `--no-browser` | **推荐开启** | 调用 `douyin_auth_login` 时不自动弹出系统默认浏览器，直接通过聊天中的二维码图片或临时 `http://127.0.0.1:<port>/login/<nonce>` 链接完成扫码。 |
 | 省略 `--profile`（`DOUYIN_PROFILE`） | **单账号日常使用强烈推荐省略** | 默认使用操作系统原生加密凭据存储（`os_native_encrypted_store`）。仅在需要多账号隔离或离线 Mock 时传入 `--profile <name>`（会切换为目录存储 `profile_auth_dir` 并提示明文告警）。 |
 | `DOUYIN_OPEN_CLI_BIN`（或 `--cli-path`） | CLI 不在默认路径时填写 | 显式指向 `douyin-open-cli` 可执行文件绝对路径。GUI 客户端（如 Claude Desktop / Cherry Studio）通常不继承 shell `PATH`，建议直接填绝对路径。 |
@@ -263,7 +264,7 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --read-only 
 ```
 
 **验证清单（Inspector 界面中依次检查）：**
-1. 点击 **Connect** 后，**Tools** 标签应列出 10 个（`--read-only` 下隐藏 `douyin_auth_logout` 与 `douyin_write_action`）或 12 个本地工具；若云端连通，额外显示 4 个 `pro_*` 工具。
+1. 点击 **Connect** 后，**Tools** 标签应列出 11 个（`--read-only` 下隐藏所有写工具，保留只读 `douyin_publish_status`）或 16 个本地工具；若云端连通，额外显示 4 个 `pro_*` 工具。
 2. **Resources** 标签应包含 `douyin://capabilities` 与 `douyin://snapshots/latest`。
 3. **Prompts** 标签（云端连通时）应包含 `viral_breakdown_sop`、`account_review_sop`、`favorites_curation_sop`、`enterprise_matrix_sop`。
 4. 在 **Tools** 中运行 `douyin_status`（无参），检查 `federation.connected`、`credential_storage` 与 `capabilities` 是否符合预期。
@@ -432,6 +433,55 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --read-only 
 
 ---
 
+## 自托管浏览器视频发布
+
+除封装 `douyin-open-cli` 进行数据分析外，`douyin-mcp-local` 还内置了**自托管 Rust 原生 CDP 浏览器发布引擎**（`crates/douyin-mcp-browser`，架构设计见 [ADR-0001](adr/0001-self-hosted-browser-publish-bot.zh-CN.md)），支持通过 **MCP 工具**（`douyin_publish_video`、`douyin_publish_status`、`douyin_publish_resume`、`douyin_publish_cancel`）或 **CLI 子命令**（`douyin-mcp-local publish start|status|resume|cancel`）自动完成抖音创作者中心视频投稿。
+
+### 1. 前置条件与强制有头（Headed）模式
+
+- **本地 Chrome / Chromium**：跨平台自动探测 Linux（`/usr/bin/google-chrome`、`google-chrome-stable`、`chromium`、`chromium-browser`）、macOS（`/Applications/Google Chrome.app`）与 Windows（`Program Files` / `LocalAppData`）及 `PATH`。
+  - 如安装在自定义路径，可通过环境变量 `DOUYIN_CHROME_PATH`（或 `DOUYIN_CHROME_BIN` / `CHROME_PATH`）显式指定。
+- **强制有头模式**：遵循 ADR-0001，严格禁止 `--headless`，必须在可见桌面会话中运行 Chrome，便于首次扫码登录或在触发风控验证时人工介入。
+- **发布时移除 `--read-only`**：开启 `--read-only` 会隐藏并拒绝 `douyin_publish_video`、`douyin_publish_resume`、`douyin_publish_cancel` 与写操作 CLI 子命令（`publish start|resume|cancel`），但仍允许只读查询 `douyin_publish_status` / `publish status`。
+
+### 2. 首次扫码登录嗅探与多账号隔离（`--account-id`）
+
+- 每个 `--account-id`（MCP 中为 `account_id`，默认 `"default"`，仅允许 `[a-zA-Z0-9_-]{1,64}`）都会分配独立的 Chrome `user-data-dir`（`<data-dir>/profiles/<account_id>`，Unix 权限 `0700`）与账号级串行文件锁。
+  - 不同账号（如 `account_a` 与 `account_b`）可并发发布；同一账号下的多个任务会自动串行排队，避免 Profile 损坏。
+- **首次登录**：若对应 Profile 尚未登录，任务会自动进入 `awaiting_auth` 并在可见 Chrome 窗口打开创作者中心登录页。使用抖音 App 扫码后，登录嗅探器会自动感知登录完成并继续上传，后续任务直接复用持久化登录态。
+
+### 3. 可选 `--cdp-endpoint`（接管已有 Chrome 实例）
+
+如果不希望由 `douyin-mcp-local` 拉起新浏览器，可先手动以远程调试端口启动 Chrome，再通过 `--cdp-endpoint`（或 MCP 参数 `cdp_endpoint`）接管：
+
+```bash
+# 示例：以远程调试端口启动本地 Chrome
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/.douyin-chrome-profile"
+
+# 通过 CLI 接管并提交发布任务
+douyin-mcp-local publish start \
+  --account-id creator_main \
+  --video /path/to/demo.mp4 \
+  --title "自托管浏览器发布演示" \
+  --caption "通过本地 CDP 调试端口完成视频上传与发布" \
+  --hashtag Rust --hashtag 抖音创作 \
+  --visibility public \
+  --cdp-endpoint http://127.0.0.1:9222
+```
+
+### 4. 幂等防重、崩溃恢复与诊断排障
+
+- **幂等防重（Idempotency）**：每次提交会基于 `account_id + 视频文件 SHA-256 + 归一化标题/文案/话题/可见性` 自动计算确定性 `idempotency_key`（也支持手动传入 `--idempotency-key`）。重复提交相同进行中或已发布任务时，直接返回既有 `job_id`（`deduplicated: true`），绝不重复发布。
+- **人工介入与安全恢复**：若遇到滑块/短信风控验证，或进程在任务进行中意外重启，任务会安全落盘为 `needs_intervention` 并附带 `intervention_guidance` 操作指引。在可见浏览器窗口中完成验证后执行：
+  ```bash
+  douyin-mcp-local publish status --job-id <job_id>
+  douyin-mcp-local publish resume --job-id <job_id>
+  ```
+  对于在 `publishing` / `verifying` 阶段暂停或中断的任务，`resume` 会优先回查 `/creator-micro/content/manage`，**绝不盲目二次点击「发布」**。
+- **脱敏诊断包**：任务进入 `needs_intervention` 或 `failed` 时，自动在 `<data-dir>/diagnostics/<run_id>/`（Unix `0700`/`0600`）保存脱敏后的 `screenshot.png`、`accessibility_summary.txt`、`step_trace.json` 与 `metadata.json`，全程自动剔除 Cookie、Token、URL 凭据、手机号与验证码。
+
+---
+
 ## 日常避坑与隐私边界
 
 ### 1. 分页与 `count` `1-30` 上限
@@ -439,8 +489,8 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --read-only 
 - 官方 CLI 不接受 `--cursor` 参数。MCP 层会自动帮你把上一页返回的 `cursor` 映射为 CLI 的 `--max-time`（`video list` 使用毫秒，`user favorites` 使用微秒）；如果同时显式传了 `max_time`，则显式 `max_time` 优先级更高。
 
 ### 2. 日常分析强烈建议开启 `--read-only`
-- 绝大多数运营场景（查状态、扫码登录、拉视频列表、查收藏、口播拆解、快照对比、云端复盘与计划生成）均为只读操作。
-- 启动时加上 `--read-only`，`douyin_auth_logout` 与 `douyin_write_action` 会直接对 AI 隐藏并拒绝执行，从机制上防止 AI 误退出登录或误发视频。
+- 绝大多数运营场景（查状态、扫码登录、拉视频列表、查收藏、口播拆解、快照对比、查询发布任务状态、云端复盘与计划生成）均为只读操作。
+- 启动时加上 `--read-only`，`douyin_auth_logout`、`douyin_write_action`、`douyin_publish_video`、`douyin_publish_resume` 与 `douyin_publish_cancel` 会直接对 AI 隐藏并拒绝执行，从机制上防止 AI 误退出登录或误发视频。
 
 ### 3. 本地 Token 隔离与系统加密存储
 - **单账号推荐省略 `--profile`**：此时 `douyin-open-cli` 直接使用**操作系统原生加密凭据存储**（macOS Keychain / Windows Credential Manager 等），`douyin_status` 显示 `credential_storage: "os_native_encrypted_store"`。

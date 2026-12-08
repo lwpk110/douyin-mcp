@@ -11,7 +11,7 @@ use crate::diagnostics::{capture_diagnostic_bundle, DiagnosticBundle, StepTraceE
 use crate::driver::BrowserDriver;
 use crate::error::{BrowserError, BrowserResult};
 use crate::human::{HumanInteractor, HumanPacingConfig};
-use crate::profile::{AccountId, ProfileManager};
+use crate::profile::{AccountId, AccountLockGuard, ProfileManager};
 use crate::selectors::{ResolvedElement, SelectorCandidate, SelectorRuleset};
 
 /// Allowed video file extensions for Douyin Creator Center upload.
@@ -295,12 +295,37 @@ impl PublishExecutor {
         &self,
         driver: &dyn BrowserDriver,
         request: &PublishRequest,
-        mut on_progress: F,
+        on_progress: F,
     ) -> BrowserResult<PublishResult>
     where
         F: FnMut(PublishProgressEvent) + Send,
     {
         // Step 0: Validate input BEFORE acquiring lock or touching browser.
+        request.validate()?;
+
+        // Acquire per-account serial execution lock (in-process + OS file lock).
+        let account_lock = self
+            .profile_manager
+            .acquire_lock(&request.account_id)
+            .await?;
+
+        self.execute_holding_lock(&account_lock, driver, request, on_progress)
+            .await
+    }
+
+    /// Execute the full publish chain when the caller already holds the
+    /// per-account [`AccountLockGuard`] (used by [`crate::PublishJobManager`]
+    /// so browser launch, execution, and shutdown share a single lock).
+    pub(crate) async fn execute_holding_lock<F>(
+        &self,
+        _account_lock: &AccountLockGuard,
+        driver: &dyn BrowserDriver,
+        request: &PublishRequest,
+        mut on_progress: F,
+    ) -> BrowserResult<PublishResult>
+    where
+        F: FnMut(PublishProgressEvent) + Send,
+    {
         request.validate()?;
 
         let run_id = Uuid::new_v4().to_string();
@@ -314,12 +339,6 @@ impl PublishExecutor {
             &mut trace,
             &mut on_progress,
         );
-
-        // Acquire per-account serial execution lock (in-process + OS file lock).
-        let _account_lock = self
-            .profile_manager
-            .acquire_lock(&request.account_id)
-            .await?;
 
         // Step 1: Ensure authenticated via Phase 1 AuthSniffer.
         emit_progress(
@@ -730,6 +749,25 @@ impl PublishExecutor {
         &self,
         driver: &dyn BrowserDriver,
         request: &PublishRequest,
+        on_progress: F,
+    ) -> BrowserResult<PublishResult>
+    where
+        F: FnMut(PublishProgressEvent) + Send,
+    {
+        let account_lock = self
+            .profile_manager
+            .acquire_lock(&request.account_id)
+            .await?;
+
+        self.verify_manage_page_only_holding_lock(&account_lock, driver, request, on_progress)
+            .await
+    }
+
+    pub(crate) async fn verify_manage_page_only_holding_lock<F>(
+        &self,
+        _account_lock: &AccountLockGuard,
+        driver: &dyn BrowserDriver,
+        request: &PublishRequest,
         mut on_progress: F,
     ) -> BrowserResult<PublishResult>
     where
@@ -737,11 +775,6 @@ impl PublishExecutor {
     {
         let run_id = Uuid::new_v4().to_string();
         let mut trace = Vec::new();
-
-        let _account_lock = self
-            .profile_manager
-            .acquire_lock(&request.account_id)
-            .await?;
 
         emit_progress(
             &run_id,

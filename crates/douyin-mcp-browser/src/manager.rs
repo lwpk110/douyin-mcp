@@ -90,14 +90,105 @@ impl PublishJobManager {
         let store = JobStore::open(&data_dir)?;
         let profile_manager = ProfileManager::new(&data_dir);
         let executor = PublishExecutor::new(publisher_config, profile_manager.clone());
-        Ok(Self {
+        let manager = Self {
             store,
             profile_manager,
             executor,
             driver_factory,
             readback_provider,
             active_tokens: Arc::new(StdMutex::new(HashMap::new())),
-        })
+        };
+        manager.recover_interrupted_jobs()?;
+        Ok(manager)
+    }
+
+    /// Scan persisted jobs for interrupted/stale in-flight states left behind by
+    /// a previous crashed or forcefully terminated process and transition them
+    /// safely to [`PublishJobState::NeedsIntervention`].
+    ///
+    /// - Skips any job whose `job_id` is active in this manager or whose
+    ///   `account_id` currently holds the OS advisory profile lock (avoiding
+    ///   interference with live workers in another process).
+    /// - Jobs interrupted in [`PublishJobState::Publishing`] are marked with
+    ///   uncertain post-publish stage (`Publishing`/`Verifying`) and explicit
+    ///   anti-duplicate guidance so `resume_job` verifies
+    ///   `/creator-micro/content/manage` first instead of re-clicking Publish.
+    pub fn recover_interrupted_jobs(&self) -> BrowserResult<Vec<PublishJobRecord>> {
+        let jobs = self.store.list()?;
+        let mut recovered = Vec::new();
+
+        for job in jobs {
+            if !job.state.is_in_flight() {
+                continue;
+            }
+
+            if let Ok(active) = self.active_tokens.lock() {
+                if active.contains_key(&job.job_id) {
+                    continue;
+                }
+            }
+
+            if self.profile_manager.is_account_locked(&job.account_id) {
+                debug!(
+                    job_id = %job.job_id,
+                    account_id = %job.account_id,
+                    state = %job.state,
+                    "skipping recovery for in-flight job: account lock is held by an active worker"
+                );
+                continue;
+            }
+
+            let updated = self.store.update(&job.job_id, |rec| {
+                if !rec.state.is_in_flight() {
+                    return Ok(());
+                }
+
+                let prev_state = rec.state;
+                if prev_state == PublishJobState::Publishing {
+                    let stage = match rec.last_stage {
+                        Some(PublishStage::Verifying) => PublishStage::Verifying,
+                        _ => PublishStage::Publishing,
+                    };
+                    rec.last_stage = Some(stage);
+                    rec.intervention_guidance = Some(build_intervention_guidance(
+                        stage,
+                        "process restarted while job was in 'publishing' state",
+                    ));
+                    rec.transition_to(
+                        PublishJobState::NeedsIntervention,
+                        "recovered interrupted 'publishing' job after process restart; verify Creator Center before resuming",
+                    )?;
+                } else {
+                    let stage = rec
+                        .last_stage
+                        .unwrap_or_else(|| job_state_to_stage(prev_state));
+                    rec.last_stage = Some(stage);
+                    rec.intervention_guidance = Some(format!(
+                        "Process restarted while job was in '{}' state. Inspect the browser window or Creator Center if needed, then call douyin_publish_resume to retry or douyin_publish_cancel to abort.",
+                        prev_state.as_str()
+                    ));
+                    rec.transition_to(
+                        PublishJobState::NeedsIntervention,
+                        format!(
+                            "recovered interrupted '{}' job after process restart",
+                            prev_state.as_str()
+                        ),
+                    )?;
+                }
+                Ok(())
+            })?;
+
+            if updated.state == PublishJobState::NeedsIntervention {
+                info!(
+                    job_id = %updated.job_id,
+                    account_id = %updated.account_id,
+                    "recovered interrupted in-flight publish job into needs_intervention"
+                );
+                recovered.push(updated);
+            }
+        }
+
+        Ok(recovered)
     }
 
     /// Convenience constructor using the production [`CdpBrowserDriverFactory`].
@@ -296,13 +387,38 @@ impl PublishJobManager {
             return;
         }
 
-        let profile_dir = match self.profile_manager.ensure_profile_dir(&record.account_id) {
-            Ok(dir) => dir,
-            Err(err) => {
-                self.record_failure(job_id, None, format!("profile setup failed: {err}"));
+        let account_lock = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => {
+                debug!(job_id, "publish job cancelled while waiting for account lock");
                 return;
             }
+            res = self.profile_manager.acquire_lock(&record.account_id) => {
+                match res {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        self.record_failure(job_id, None, format!("account lock setup failed: {err}"));
+                        return;
+                    }
+                }
+            }
         };
+
+        // Re-check cancellation after acquiring the per-account lock.
+        if cancel_token.is_cancelled()
+            || matches!(
+                self.store.load(job_id),
+                Ok(ref latest) if latest.state == PublishJobState::Cancelled
+            )
+        {
+            debug!(
+                job_id,
+                "publish job cancelled before browser startup after lock acquisition"
+            );
+            return;
+        }
+
+        let profile_dir = account_lock.profile_dir().to_path_buf();
 
         let driver = tokio::select! {
             biased;
@@ -341,17 +457,28 @@ impl PublishJobManager {
             res = async {
                 if verify_manage_only {
                     self.executor
-                        .verify_manage_page_only(driver.as_ref(), &record.request, on_progress)
+                        .verify_manage_page_only_holding_lock(
+                            &account_lock,
+                            driver.as_ref(),
+                            &record.request,
+                            on_progress,
+                        )
                         .await
                 } else {
                     self.executor
-                        .execute(driver.as_ref(), &record.request, on_progress)
+                        .execute_holding_lock(
+                            &account_lock,
+                            driver.as_ref(),
+                            &record.request,
+                            on_progress,
+                        )
                         .await
                 }
             } => res,
         };
 
         let _ = driver.close().await;
+        drop(account_lock);
 
         if cancel_token.is_cancelled() {
             return;
@@ -500,6 +627,20 @@ fn stage_to_job_state(stage: PublishStage) -> Option<PublishJobState> {
         PublishStage::Publishing => Some(PublishJobState::Publishing),
         PublishStage::Verifying => None,
         PublishStage::Completed => Some(PublishJobState::Published),
+    }
+}
+
+fn job_state_to_stage(state: PublishJobState) -> PublishStage {
+    match state {
+        PublishJobState::Pending | PublishJobState::AwaitingAuth => PublishStage::AwaitingAuth,
+        PublishJobState::Uploading => PublishStage::Uploading,
+        PublishJobState::Editing => PublishStage::Editing,
+        PublishJobState::Checking => PublishStage::Checking,
+        PublishJobState::Publishing => PublishStage::Publishing,
+        PublishJobState::Published => PublishStage::Completed,
+        PublishJobState::NeedsIntervention
+        | PublishJobState::Failed
+        | PublishJobState::Cancelled => PublishStage::Validating,
     }
 }
 

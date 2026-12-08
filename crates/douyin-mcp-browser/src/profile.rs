@@ -203,6 +203,37 @@ impl ProfileManager {
         })
     }
 
+    /// Non-blocking check for whether any task in this process or another OS
+    /// process currently holds the serial execution lock for `account_id`.
+    ///
+    /// Used during crash recovery to distinguish stale in-flight jobs left on
+    /// disk by a dead process from actively running jobs in another process.
+    pub fn is_account_locked(&self, account_id: &AccountId) -> bool {
+        if let Ok(account_mutex) = self.account_mutex(account_id) {
+            let Ok(_in_process_guard) = account_mutex.try_lock() else {
+                return true;
+            };
+
+            let lock_path = self.profile_dir(account_id).join(LOCK_FILE_NAME);
+            if !lock_path.exists() {
+                return false;
+            }
+            if let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) {
+                match FileExt::try_lock(&file) {
+                    Ok(()) => {
+                        let _ = FileExt::unlock(&file);
+                        false
+                    }
+                    Err(_) => true,
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    }
+
     fn account_mutex(&self, account_id: &AccountId) -> BrowserResult<Arc<AsyncMutex<()>>> {
         let mut guard = self.locks.lock().map_err(|_| {
             BrowserError::LockError("internal account lock registry poisoned".to_string())

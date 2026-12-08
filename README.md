@@ -22,9 +22,10 @@ Rust federated Model Context Protocol (MCP) workspace for the official Douyin CL
 |  1. CLI Locator & Dynamic Probe (--version, --help, subcommand --help)            |
 |  2. Credential Isolation: OS Native Encrypted Store (or --profile auth dir)       |
 |  3. Dual-Channel QR Login: MCP ImageContent PNG + 127.0.0.1:0/login/<nonce>       |
-|  4. 12 Local Tools: status, auth_{login,complete,logout}, video_{list,text,       |
+|  4. 16 Local Tools: status, auth_{login,complete,logout}, video_{list,text,       |
 |     breakdown}, user_favorites, resolve_share_link, snapshot_{capture,diff},      |
-|     write_action (allowlists publish create: preview -> confirm_token -> execute) |
+|     write_action (allowlists publish create: preview -> confirm_token -> execute),|
+|     and publish_{video,status,resume,cancel} (self-hosted browser publish bot)    |
 |  5. 2 Resources: douyin://capabilities, douyin://snapshots/latest                 |
 |                                                                                   |
 |  [Privacy Boundary: NEVER transmits local Douyin tokens, auth paths, or env vars] |
@@ -51,7 +52,8 @@ Rust federated Model Context Protocol (MCP) workspace for the official Douyin CL
 | :--- | :--- |
 | [`crates/douyin-mcp-common`](crates/douyin-mcp-common) | Strictly sanitized shared domain models (`VideoItem`, `TranscriptResult`, `CapabilityMatrix`, `SnapshotRecord`, `SnapshotDiff`, `SkillSummary`, `CustomPlanRequest`, `ViralBreakdownAnalysis`) and error types. Zero secrets/tokens. |
 | [`crates/douyin-mcp-cloud`](crates/douyin-mcp-cloud) | Remote Streamable HTTP MCP server (`rmcp 3.12.1`, `axum`, `tokio`) providing Bearer auth (`free` / `pro` / `enterprise`), 4 tier-gated Skills exposed as both Tools (`pro_*`) and MCP Prompts, custom growth plans, and 5-step viral breakdown engine. |
-| [`crates/douyin-mcp-local`](crates/douyin-mcp-local) | Local stdio MCP server (`rmcp 3.12.1`) exposing 12 `douyin_*` tools and 2 `douyin://` resources wrapping `douyin-open-cli`, dual-channel QR login, WriteGuard, local snapshots, federated cloud client with 3s graceful degradation, plus `mock-douyin-open-cli` binary for offline verification. |
+| [`crates/douyin-mcp-browser`](crates/douyin-mcp-browser) | Self-hosted Rust CDP browser publish engine (`chromiumoxide`), headed-only Creator Center QR login sniffer, human-like interaction primitives, layered selector ruleset, isolated per-account profiles/locks, and crash-safe 10-state persisted publish job manager ([ADR-0001](docs/adr/0001-self-hosted-browser-publish-bot.md)). |
+| [`crates/douyin-mcp-local`](crates/douyin-mcp-local) | Local stdio MCP server (`rmcp 3.12.1`) exposing 16 `douyin_*` tools (including 4 async browser publish tools) and 2 `douyin://` resources wrapping `douyin-open-cli`, dual-channel QR login, WriteGuard, local snapshots, `publish` CLI subcommands, federated cloud client with 3s graceful degradation, plus `mock-douyin-open-cli` binary for offline verification. |
 
 ---
 
@@ -293,10 +295,45 @@ Endpoints:
 | `--data-dir` | `DOUYIN_MCP_DATA_DIR` | OS local data dir | Overrides storage root for snapshots and profile directories. |
 | `--cloud-url` | `DOUYIN_PRO_URL` | *(unset)* | Remote `douyin-mcp-cloud` `/mcp` URL. |
 | `--cloud-token` | `DOUYIN_PRO_TOKEN` | *(unset)* | Bearer subscription token for `douyin-mcp-cloud`. |
-| `--read-only` | — | `false` | Disables and rejects `douyin_auth_logout` and `douyin_write_action`. |
+| `--read-only` | — | `false` | Disables and rejects write tools (`douyin_auth_logout`, `douyin_write_action`, `douyin_publish_video`, `douyin_publish_resume`, `douyin_publish_cancel`) and write `publish` CLI subcommands (`douyin_publish_status` / `publish status` remain available). |
 | `--no-browser` | — | `false` | Skips auto-opening the system browser on `douyin_auth_login`. |
 | `--cloud-timeout-ms` | — | `3000` | Federation connect timeout in ms (min `100`). Local tools stay 100% available if cloud is unset, returns `401`, or times out. |
 | `--cli-timeout-ms` | — | `15000` | Subprocess timeout in ms for `douyin-open-cli` (min `500`). |
+| — | `DOUYIN_CHROME_PATH` / `DOUYIN_CHROME_BIN` | auto-discovered | Optional override path to a local Google Chrome / Chromium executable for self-hosted browser publishing (falls back to `CHROME_PATH`, standard OS install paths, and `PATH`). |
+
+### Self-Hosted Browser Publish CLI Subcommands (`douyin-mcp-local publish`)
+
+When invoked with the `publish` subcommand instead of stdio MCP mode, `douyin-mcp-local` runs the self-hosted headed Chrome publish workflow directly against Douyin Creator Center (see [ADR-0001](docs/adr/0001-self-hosted-browser-publish-bot.md) and [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md#self-hosted-browser-video-publishing)):
+
+```bash
+# Submit a publish job (launches headed Chrome with isolated profile for --account-id)
+douyin-mcp-local publish start \
+  --account-id creator_main \
+  --video /path/to/demo.mp4 \
+  --title "Rust MCP Self-Hosted Publish Demo" \
+  --caption "Automated Creator Center upload with human-like pacing" \
+  --hashtag Rust --hashtag Douyin \
+  --visibility public
+
+# Optional: attach to an existing Chrome instance or return immediately without waiting
+douyin-mcp-local publish start \
+  --account-id creator_main \
+  --video /path/to/demo.mp4 \
+  --title "Demo" \
+  --cdp-endpoint http://127.0.0.1:9222 \
+  --no-wait
+
+# Query persisted status, stage history, guidance, and diagnostic bundle paths
+douyin-mcp-local publish status --job-id <job_id>
+
+# Resume a job paused in needs_intervention (e.g. after QR login or CAPTCHA)
+douyin-mcp-local publish resume --job-id <job_id>
+
+# Cancel a job in a cancellable state (refuses cancelling publishing/published jobs)
+douyin-mcp-local publish cancel --job-id <job_id>
+```
+
+> Passing `--read-only` rejects `publish start`, `publish resume`, and `publish cancel` while still allowing `publish status`.
 
 ---
 
@@ -451,7 +488,7 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --no-browser
 
 ## MCP Tools, Resources & Prompts Reference
 
-### Local Tools (`douyin-mcp-local` — 12 tools)
+### Local Tools (`douyin-mcp-local` — 16 tools)
 
 | Tool | Key Input Parameters | Behavior & Notes |
 | :--- | :--- | :--- |
@@ -467,6 +504,10 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --no-browser
 | `douyin_snapshot_capture` | `cursor?`, `count?` (`1-30`) | Persists sanitized video engagement metrics under `<data-dir>/snapshots/`. |
 | `douyin_snapshot_diff` | `baseline_snapshot_id?`, `current_snapshot_id?` | Compares two snapshots (defaults to previous vs latest) and reports per-video deltas, `new_video_count`, and `surging_video_count`. |
 | `douyin_write_action` | `command` (`["publish", "create"]`), `payload`, `mode?` (`"preview"` \| `"execute"`), `confirm_token?` | Two-phase WriteGuard: `mode="preview"` runs `--dry-run` and mints a 5-minute single-use `wct_*` `confirm_token` bound by SHA-256 to `(profile, command, payload)`; `mode="execute"` consumes the token and runs `--yes` once (never auto-retries on timeout/uncertain outcome). Hidden when `--read-only` or when `supports_write_commands` is `false`. |
+| `douyin_publish_video` | `video_path` *(required)*, `title` *(required)*, `caption?`, `hashtags?`, `visibility?` (`"public"` \| `"friends"` \| `"private"`), `account_id?` (`"default"`), `idempotency_key?`, `cdp_endpoint?` | Submits an async self-hosted browser video publish job to Douyin Creator Center (ADR-0001). Returns `job_id`, `idempotency_key`, and initial state immediately; deduplicates identical submissions. Hidden/rejected under `--read-only`. |
+| `douyin_publish_status` | `job_id` *(required)* | Read-only query returning persisted job state, transition history, `intervention_guidance`, sanitized diagnostic bundle paths, and optional non-blocking `douyin-open-cli` readback. Available even under `--read-only`. |
+| `douyin_publish_resume` | `job_id` *(required)* | Resumes a job paused in `needs_intervention` after human login/CAPTCHA resolution. For uncertain post-publish states (`publishing` / `verifying`), checks `/creator-micro/content/manage` first and never blindly double-clicks Publish. Hidden/rejected under `--read-only`. |
+| `douyin_publish_cancel` | `job_id` *(required)* | Cancels a publish job in a cancellable state (`pending`..`checking`, `needs_intervention`). Strictly refuses cancelling `publishing`, `published`, `failed`, or `cancelled` jobs. Hidden/rejected under `--read-only`. |
 
 ### Cloud Federated Tools (`douyin-mcp-cloud` — 4 tools)
 

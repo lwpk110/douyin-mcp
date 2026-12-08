@@ -64,7 +64,9 @@ pub struct DiagnosticBundle {
 const SENSITIVE_KV_PREFIXES: &[&str] = &[
     "set-cookie:",
     "cookie:",
+    "cookie=",
     "authorization:",
+    "x-tt-token:",
     "bearer ",
     "sessionid=",
     "session_id=",
@@ -100,10 +102,37 @@ const CODE_CONTEXT_KEYWORDS: &[&str] = &[
 /// - 4–8 digit verification/SMS/CAPTCHA codes near code keywords
 /// - Caps output length to keep diagnostic files bounded
 pub fn sanitize_diagnostic_text(raw: &str) -> String {
-    let mut text = redact_sensitive_kv(raw);
+    let mut text = redact_url_userinfo(raw);
+    text = redact_sensitive_kv(&text);
     text = redact_phone_numbers(&text);
     text = redact_verification_codes(&text);
     truncate_utf8(&text, MAX_DIAGNOSTIC_TEXT_BYTES)
+}
+
+/// Redact embedded URL credentials (`scheme://user:pass@host` -> `scheme://<redacted>@host`).
+fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("://") {
+        let after_scheme = pos + 3;
+        out.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        // Find the authority boundary (first '/', '?', '#', or whitespace).
+        let auth_end = tail
+            .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..auth_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("<redacted>@");
+            out.push_str(&authority[at_pos + 1..]);
+            rest = &tail[auth_end..];
+        } else {
+            out.push_str(authority);
+            rest = &tail[auth_end..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Sanitize a URL by stripping query parameters and fragments that may carry tokens.
