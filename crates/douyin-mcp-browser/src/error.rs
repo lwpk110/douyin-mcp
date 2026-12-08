@@ -18,6 +18,12 @@ pub enum BrowserError {
     #[error("invalid browser launch configuration: {0}")]
     InvalidConfig(String),
 
+    #[error("invalid publish request input: {0}")]
+    InvalidInput(String),
+
+    #[error("invalid selector ruleset: {0}")]
+    InvalidSelectorRuleset(String),
+
     #[error("failed to launch browser: {0}")]
     LaunchFailed(String),
 

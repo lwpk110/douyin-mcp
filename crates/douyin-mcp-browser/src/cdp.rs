@@ -1,11 +1,16 @@
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use chromiumoxide::browser::{Browser, BrowserConfig};
 use chromiumoxide::cdp::browser_protocol::accessibility::GetFullAxTreeParams;
 use chromiumoxide::cdp::browser_protocol::dom::SetFileInputFilesParams;
+use chromiumoxide::cdp::browser_protocol::input::{
+    DispatchKeyEventParams, DispatchKeyEventType, DispatchMouseEventParams, DispatchMouseEventType,
+    InsertTextParams, MouseButton,
+};
 use chromiumoxide::cdp::browser_protocol::page::{
     AddScriptToEvaluateOnNewDocumentParams, CaptureScreenshotFormat,
 };
@@ -17,8 +22,10 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::Url;
 
+use crate::diagnostics::sanitize_diagnostic_text;
 use crate::driver::BrowserDriver;
 use crate::error::{BrowserError, BrowserResult};
+use crate::selectors::{order_candidates_layered, ResolvedElement, SelectorCandidate};
 
 /// Default browser window size for headed Chrome launches.
 pub const DEFAULT_WINDOW_SIZE: (u32, u32) = (1366, 900);
@@ -276,6 +283,7 @@ struct CdpSession {
 pub struct CdpBrowserDriver {
     session: Mutex<Option<CdpSession>>,
     navigation_timeout: Duration,
+    semantic_ref_counter: AtomicU64,
 }
 
 impl CdpBrowserDriver {
@@ -364,6 +372,7 @@ impl CdpBrowserDriver {
                 owns_browser,
             })),
             navigation_timeout: config.navigation_timeout,
+            semantic_ref_counter: AtomicU64::new(1),
         })
     }
 
@@ -484,6 +493,11 @@ impl BrowserDriver for CdpBrowserDriver {
         Ok(lines.join("\n"))
     }
 
+    async fn accessibility_summary(&self) -> BrowserResult<String> {
+        let snapshot = self.accessibility_snapshot().await?;
+        Ok(sanitize_diagnostic_text(&snapshot))
+    }
+
     async fn screenshot_png(&self) -> BrowserResult<Vec<u8>> {
         let page = self.active_page().await?;
         let params = ScreenshotParams::builder()
@@ -530,6 +544,231 @@ impl BrowserDriver for CdpBrowserDriver {
         Ok(())
     }
 
+    async fn scroll_into_view(&self, selector: &str) -> BrowserResult<()> {
+        let page = self.active_page().await?;
+        let escaped = serde_json::to_string(selector)
+            .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?;
+        let expr = format!(
+            "(() => {{ const el = document.querySelector({escaped}); if (!el) return false; el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }}); return true; }})()"
+        );
+        let found: bool = page
+            .evaluate(expr)
+            .await
+            .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?
+            .into_value()
+            .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?;
+        if !found {
+            return Err(BrowserError::ElementNotFound(selector.to_string()));
+        }
+        Ok(())
+    }
+
+    async fn element_center(&self, selector: &str) -> BrowserResult<(f64, f64)> {
+        let page = self.active_page().await?;
+        let escaped = serde_json::to_string(selector)
+            .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?;
+        let expr = format!(
+            "(() => {{ const el = document.querySelector({escaped}); if (!el) return null; const r = el.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }})()"
+        );
+        let coords: Option<Vec<f64>> = page
+            .evaluate(expr)
+            .await
+            .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?
+            .into_value()
+            .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?;
+        match coords {
+            Some(pair) if pair.len() == 2 => Ok((pair[0], pair[1])),
+            _ => Err(BrowserError::ElementNotFound(selector.to_string())),
+        }
+    }
+
+    async fn move_mouse(&self, x: f64, y: f64) -> BrowserResult<()> {
+        let page = self.active_page().await?;
+        let params = DispatchMouseEventParams::builder()
+            .r#type(DispatchMouseEventType::MouseMoved)
+            .x(x)
+            .y(y)
+            .build()
+            .map_err(|e| BrowserError::InteractionFailed(e.to_string()))?;
+        page.execute(params)
+            .await
+            .map_err(|e| BrowserError::InteractionFailed(format!("move_mouse failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn click_at(&self, x: f64, y: f64) -> BrowserResult<()> {
+        let page = self.active_page().await?;
+        let down = DispatchMouseEventParams::builder()
+            .r#type(DispatchMouseEventType::MousePressed)
+            .x(x)
+            .y(y)
+            .button(MouseButton::Left)
+            .click_count(1)
+            .build()
+            .map_err(|e| BrowserError::InteractionFailed(e.to_string()))?;
+        page.execute(down)
+            .await
+            .map_err(|e| BrowserError::InteractionFailed(format!("mouse press failed: {e}")))?;
+
+        let up = DispatchMouseEventParams::builder()
+            .r#type(DispatchMouseEventType::MouseReleased)
+            .x(x)
+            .y(y)
+            .button(MouseButton::Left)
+            .click_count(1)
+            .build()
+            .map_err(|e| BrowserError::InteractionFailed(e.to_string()))?;
+        page.execute(up)
+            .await
+            .map_err(|e| BrowserError::InteractionFailed(format!("mouse release failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn type_char(&self, ch: &str) -> BrowserResult<()> {
+        let page = self.active_page().await?;
+        page.execute(InsertTextParams::new(ch.to_string()))
+            .await
+            .map_err(|e| BrowserError::InteractionFailed(format!("type_char failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn press_key(&self, key: &str) -> BrowserResult<()> {
+        let page = self.active_page().await?;
+        let (key_name, code, vk) = map_named_key(key);
+
+        let down = DispatchKeyEventParams::builder()
+            .r#type(DispatchKeyEventType::KeyDown)
+            .key(key_name)
+            .code(code)
+            .windows_virtual_key_code(vk)
+            .native_virtual_key_code(vk)
+            .build()
+            .map_err(|e| BrowserError::InteractionFailed(e.to_string()))?;
+        page.execute(down).await.map_err(|e| {
+            BrowserError::InteractionFailed(format!("key down '{key}' failed: {e}"))
+        })?;
+
+        let up = DispatchKeyEventParams::builder()
+            .r#type(DispatchKeyEventType::KeyUp)
+            .key(key_name)
+            .code(code)
+            .windows_virtual_key_code(vk)
+            .native_virtual_key_code(vk)
+            .build()
+            .map_err(|e| BrowserError::InteractionFailed(e.to_string()))?;
+        page.execute(up)
+            .await
+            .map_err(|e| BrowserError::InteractionFailed(format!("key up '{key}' failed: {e}")))?;
+        Ok(())
+    }
+
+    async fn clear_active_input(&self) -> BrowserResult<()> {
+        let page = self.active_page().await?;
+        let expr = r#"(() => {
+            const el = document.activeElement;
+            if (!el) return false;
+            if (el.isContentEditable) {
+                el.textContent = '';
+                el.dispatchEvent(new InputEvent('input', { bubbles: true }));
+                return true;
+            }
+            if ('value' in el) {
+                const proto = Object.getPrototypeOf(el);
+                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                if (setter) {
+                    setter.call(el, '');
+                } else {
+                    el.value = '';
+                }
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+                return true;
+            }
+            return false;
+        })()"#;
+        let _cleared: bool = page
+            .evaluate(expr)
+            .await
+            .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?
+            .into_value()
+            .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn find_first_selector(
+        &self,
+        selectors: &[SelectorCandidate],
+    ) -> BrowserResult<Option<ResolvedElement>> {
+        let page = self.active_page().await?;
+        for candidate in order_candidates_layered(selectors) {
+            match candidate {
+                SelectorCandidate::Semantic { role, text, exact } => {
+                    let ref_id = self.semantic_ref_counter.fetch_add(1, Ordering::Relaxed);
+                    let role_json = serde_json::to_string(role)
+                        .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?;
+                    let text_json = serde_json::to_string(text)
+                        .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?;
+                    let expr = format!(
+                        r#"(() => {{
+                            const targetRole = {role_json};
+                            const targetText = {text_json}.trim();
+                            const exact = {exact};
+                            const roleSelectorMap = {{
+                                button: 'button, [role="button"], a[role="button"]',
+                                file_input: 'input[type="file"]',
+                                textbox: 'input:not([type="hidden"]):not([type="file"]), textarea, [contenteditable="true"], [role="textbox"]',
+                                tab: '[role="tab"], button',
+                                option: '[role="option"], li',
+                                listitem: '[role="listitem"], li'
+                            }};
+                            const query = targetRole && roleSelectorMap[targetRole]
+                                ? roleSelectorMap[targetRole]
+                                : (targetRole ? `[role="${{targetRole}}"]` : 'button, a, input, textarea, [contenteditable="true"], [role], span, div, li');
+                            const nodes = Array.from(document.querySelectorAll(query));
+                            for (const el of nodes) {{
+                                const style = window.getComputedStyle(el);
+                                if (style.display === 'none' || style.visibility === 'hidden') continue;
+                                const candidates = [
+                                    (el.getAttribute('aria-label') || '').trim(),
+                                    (el.getAttribute('placeholder') || '').trim(),
+                                    (el.getAttribute('data-placeholder') || '').trim(),
+                                    (el.innerText || el.textContent || '').trim()
+                                ].filter(Boolean);
+                                const matched = candidates.some((c) => exact ? c === targetText : c.includes(targetText));
+                                if (matched) {{
+                                    el.setAttribute('data-douyin-mcp-ref', '{ref_id}');
+                                    return '[data-douyin-mcp-ref="{ref_id}"]';
+                                }}
+                            }}
+                            return null;
+                        }})()"#
+                    );
+                    let handle: Option<String> = page
+                        .evaluate(expr)
+                        .await
+                        .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?
+                        .into_value()
+                        .map_err(|e| BrowserError::EvaluationFailed(e.to_string()))?;
+                    if let Some(handle) = handle {
+                        return Ok(Some(ResolvedElement {
+                            candidate: candidate.clone(),
+                            handle,
+                        }));
+                    }
+                }
+                SelectorCandidate::Css { selector } => {
+                    if self.query_exists(selector).await? {
+                        return Ok(Some(ResolvedElement {
+                            candidate: candidate.clone(),
+                            handle: selector.clone(),
+                        }));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     async fn close(&self) -> BrowserResult<()> {
         let mut guard = self.session.lock().await;
         if let Some(mut session) = guard.take() {
@@ -539,5 +778,18 @@ impl BrowserDriver for CdpBrowserDriver {
             session.handler_task.abort();
         }
         Ok(())
+    }
+}
+
+fn map_named_key(key: &str) -> (&str, &str, i64) {
+    match key {
+        "Enter" => ("Enter", "Enter", 13),
+        "Escape" => ("Escape", "Escape", 27),
+        "Backspace" => ("Backspace", "Backspace", 8),
+        "Tab" => ("Tab", "Tab", 9),
+        "Space" | " " => (" ", "Space", 32),
+        "ArrowDown" => ("ArrowDown", "ArrowDown", 40),
+        "ArrowUp" => ("ArrowUp", "ArrowUp", 38),
+        other => (other, other, 0),
     }
 }
