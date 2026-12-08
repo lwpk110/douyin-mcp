@@ -1,6 +1,7 @@
 use clap::Parser;
 use douyin_mcp_local::{
-    config::{LocalCliArgs, LocalConfig},
+    config::{LocalCliArgs, LocalConfig, LocalSubcommand},
+    publish::run_publish_cli,
     run_stdio_server,
 };
 use tracing_subscriber::EnvFilter;
@@ -15,7 +16,12 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let args = LocalCliArgs::parse();
+    let mut args = LocalCliArgs::parse();
+    let command = args.command.take();
     let config = LocalConfig::from_args(args);
-    run_stdio_server(config).await
+
+    match command {
+        Some(LocalSubcommand::Publish { action }) => run_publish_cli(config, action).await,
+        None => run_stdio_server(config).await,
+    }
 }

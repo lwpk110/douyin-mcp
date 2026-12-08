@@ -4,6 +4,7 @@ pub mod config;
 pub mod federation;
 pub mod guard;
 pub mod mcp;
+pub mod publish;
 pub mod services;
 pub mod tls;
 
@@ -19,6 +20,7 @@ use crate::{
     federation::CloudFederation,
     guard::WriteGuard,
     mcp::LocalMcpServer,
+    publish::{build_publish_manager, OpenCliReadbackProvider},
     tls::ensure_rustls_provider,
 };
 
@@ -67,11 +69,18 @@ pub async fn build_local_server(
         .await,
     );
 
-    let server = LocalMcpServer::new(
+    let readback_provider = Arc::new(OpenCliReadbackProvider::new(auth.clone(), runner.clone()));
+    let publish_manager = Arc::new(build_publish_manager(
+        &config.data_dir,
+        Some(readback_provider),
+    )?);
+
+    let server = LocalMcpServer::with_publish_manager(
         runner,
         auth.clone(),
         write_guard,
         federation.clone(),
+        publish_manager,
         capabilities,
         config.data_dir,
         config.read_only,

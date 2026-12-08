@@ -721,6 +721,74 @@ impl PublishExecutor {
         }
     }
 
+    /// Safely verify whether a previously submitted video is already present on
+    /// `/creator-micro/content/manage` without ever clicking 「发布」 again.
+    ///
+    /// Used by Phase 3 `resume_job` when a job entered `needs_intervention` during
+    /// `Publishing` or `Verifying` (uncertain post-publish state).
+    pub async fn verify_manage_page_only<F>(
+        &self,
+        driver: &dyn BrowserDriver,
+        request: &PublishRequest,
+        mut on_progress: F,
+    ) -> BrowserResult<PublishResult>
+    where
+        F: FnMut(PublishProgressEvent) + Send,
+    {
+        let run_id = Uuid::new_v4().to_string();
+        let mut trace = Vec::new();
+
+        let _account_lock = self
+            .profile_manager
+            .acquire_lock(&request.account_id)
+            .await?;
+
+        emit_progress(
+            &run_id,
+            PublishStage::Verifying,
+            "resuming uncertain post-publish state: verifying /creator-micro/content/manage without re-clicking Publish",
+            &mut trace,
+            &mut on_progress,
+        );
+
+        match self.verify_submission(driver, request, &mut trace).await? {
+            VerificationStatus::Published {
+                manage_url,
+                verified_via_manage_page,
+            } => {
+                emit_progress(
+                    &run_id,
+                    PublishStage::Completed,
+                    "confirmed video published on /creator-micro/content/manage",
+                    &mut trace,
+                    &mut on_progress,
+                );
+                Ok(PublishResult {
+                    run_id,
+                    account_id: request.account_id.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                    outcome: PublishOutcome::Published {
+                        manage_url,
+                        verified_via_manage_page,
+                    },
+                    trace,
+                    diagnostics: None,
+                })
+            }
+            VerificationStatus::NeedsIntervention(reason) => {
+                self.finish_intervention(
+                    &run_id,
+                    request,
+                    Some(driver),
+                    PublishStage::Verifying,
+                    reason,
+                    trace,
+                )
+                .await
+            }
+        }
+    }
+
     async fn check_risk_control(
         &self,
         driver: &dyn BrowserDriver,
