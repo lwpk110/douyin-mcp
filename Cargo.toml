@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/douyin-mcp-common",
+    "crates/douyin-mcp-browser",
     "crates/douyin-mcp-cloud",
     "crates/douyin-mcp-local",
 ]
@@ -15,6 +16,11 @@ repository = "https://github.com/lwpk110/douyin-mcp"
 
 [workspace.dependencies]
 douyin-mcp-common = { path = "crates/douyin-mcp-common" }
+douyin-mcp-browser = { path = "crates/douyin-mcp-browser" }
+async-trait = "0.1"
+chromiumoxide = { version = "0.9", default-features = false, features = ["bytes"] }
+fastrand = "2"
+fs4 = "1"
 rmcp = { version = "3.12.1", default-features = false }
 axum = "0.8"
 http = "1"
