@@ -1,6 +1,7 @@
 //! Self-hosted, deterministic browser automation driver, Creator Center
 //! authentication sniffer, human-like interaction primitives, layered selector
-//! ruleset, and full-chain publish executor for `douyin-mcp` (ADR-0001 Phase 1 & 2).
+//! ruleset, full-chain publish executor, and persisted async job state machine
+//! for `douyin-mcp` (ADR-0001 Phase 1–3).
 
 pub mod auth;
 pub mod cdp;
@@ -8,6 +9,8 @@ pub mod diagnostics;
 pub mod driver;
 pub mod error;
 pub mod human;
+pub mod job;
+pub mod manager;
 pub mod mock;
 pub mod profile;
 pub mod publisher;
@@ -31,6 +34,13 @@ pub use error::{BrowserError, BrowserResult};
 pub use human::{
     generate_mouse_trajectory, is_natural_pause_char, sample_delay_ms, HumanInteractor,
     HumanPacingConfig, PointerPoint,
+};
+pub use job::{
+    derive_idempotency_key, JobStore, PostPublishReadback, PublishJobRecord, PublishJobState,
+    StateTransitionRecord,
+};
+pub use manager::{
+    BrowserDriverFactory, CdpBrowserDriverFactory, PostPublishReadbackProvider, PublishJobManager,
 };
 pub use mock::{MockBrowserDriver, MockPageState, MockSemanticElement};
 pub use profile::{

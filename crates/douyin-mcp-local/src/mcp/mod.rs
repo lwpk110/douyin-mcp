@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use douyin_mcp_browser::{
+    AccountId, PublishJobManager, PublishRequest, PublishVisibility, PublisherConfig,
+};
 use douyin_mcp_common::CapabilityMatrix;
 use rmcp::{
     handler::server::{router::tool::ToolRouter, tool::ToolCallContext, wrapper::Parameters},
@@ -35,7 +38,13 @@ use crate::{
 const CAPABILITIES_URI: &str = "douyin://capabilities";
 const SNAPSHOTS_LATEST_URI: &str = "douyin://snapshots/latest";
 
-const NON_READ_ONLY_TOOLS: &[&str] = &["douyin_auth_logout", "douyin_write_action"];
+const NON_READ_ONLY_TOOLS: &[&str] = &[
+    "douyin_auth_logout",
+    "douyin_write_action",
+    "douyin_publish_video",
+    "douyin_publish_resume",
+    "douyin_publish_cancel",
+];
 
 #[derive(Debug, Default, Deserialize, Serialize, JsonSchema)]
 pub struct VideoListParams {
@@ -125,12 +134,63 @@ fn default_preview_mode() -> WriteMode {
     WriteMode::Preview
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PublishVisibilityParam {
+    Public,
+    Friends,
+    Private,
+}
+
+impl From<PublishVisibilityParam> for PublishVisibility {
+    fn from(v: PublishVisibilityParam) -> Self {
+        match v {
+            PublishVisibilityParam::Public => Self::Public,
+            PublishVisibilityParam::Friends => Self::Friends,
+            PublishVisibilityParam::Private => Self::Private,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct PublishVideoParams {
+    /// Isolated browser profile account identifier (defaults to "default").
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Absolute or local path to the video file (.mp4, .mov, .webm).
+    pub video_path: String,
+    /// Video title (max 100 chars, single line).
+    pub title: String,
+    /// Video caption / description text.
+    #[serde(default)]
+    pub caption: String,
+    /// Hashtag topics (with or without leading '#', max 20).
+    #[serde(default)]
+    pub hashtags: Vec<String>,
+    /// Optional visibility setting: "public", "friends", or "private".
+    #[serde(default)]
+    pub visibility: Option<PublishVisibilityParam>,
+    /// Optional caller-supplied idempotency key to deduplicate submissions.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Optional external Chrome DevTools Protocol endpoint (e.g. "http://127.0.0.1:9222").
+    #[serde(default)]
+    pub cdp_endpoint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct PublishJobIdParams {
+    /// Publish job ID returned by `douyin_publish_video`.
+    pub job_id: String,
+}
+
 #[derive(Clone)]
 pub struct LocalMcpServer {
     runner: Arc<CliRunner>,
     auth: Arc<AuthManager>,
     write_guard: Arc<WriteGuard>,
     federation: Arc<CloudFederation>,
+    publish_manager: Arc<PublishJobManager>,
     capabilities: CapabilityMatrix,
     data_dir: PathBuf,
     read_only: bool,
@@ -143,6 +203,37 @@ impl LocalMcpServer {
         auth: Arc<AuthManager>,
         write_guard: Arc<WriteGuard>,
         federation: Arc<CloudFederation>,
+        capabilities: CapabilityMatrix,
+        data_dir: PathBuf,
+        read_only: bool,
+    ) -> Self {
+        let readback = Arc::new(crate::publish::OpenCliReadbackProvider::new(
+            auth.clone(),
+            runner.clone(),
+        ));
+        let publish_manager = Arc::new(
+            PublishJobManager::with_cdp(&data_dir, PublisherConfig::default(), Some(readback))
+                .expect("failed to initialize PublishJobManager"),
+        );
+        Self::with_publish_manager(
+            runner,
+            auth,
+            write_guard,
+            federation,
+            publish_manager,
+            capabilities,
+            data_dir,
+            read_only,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_publish_manager(
+        runner: Arc<CliRunner>,
+        auth: Arc<AuthManager>,
+        write_guard: Arc<WriteGuard>,
+        federation: Arc<CloudFederation>,
+        publish_manager: Arc<PublishJobManager>,
         capabilities: CapabilityMatrix,
         data_dir: PathBuf,
         read_only: bool,
@@ -162,6 +253,7 @@ impl LocalMcpServer {
             auth,
             write_guard,
             federation,
+            publish_manager,
             capabilities,
             data_dir,
             read_only,
@@ -439,6 +531,140 @@ impl LocalMcpServer {
             Err(err) => Ok(Self::tool_err("write_guard_rejected", err.to_string())),
         }
     }
+
+    #[tool(
+        name = "douyin_publish_video",
+        description = "Submit an async self-hosted browser video publish job to Douyin Creator Center (returns job_id, idempotency_key, and initial state immediately; deduplicates identical submissions; hidden in --read-only mode).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn douyin_publish_video(
+        &self,
+        Parameters(params): Parameters<PublishVideoParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if self.read_only {
+            return Ok(Self::tool_err(
+                "read_only_mode",
+                "douyin_publish_video is disabled in --read-only mode",
+            ));
+        }
+
+        let raw_account = params
+            .account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        let account_id = match AccountId::new(raw_account) {
+            Ok(id) => id,
+            Err(err) => return Ok(Self::tool_err("invalid_account_id", err.to_string())),
+        };
+
+        let request = PublishRequest {
+            account_id,
+            video_path: PathBuf::from(params.video_path),
+            title: params.title,
+            caption: params.caption,
+            hashtags: params.hashtags,
+            visibility: params.visibility.map(Into::into),
+            idempotency_key: params.idempotency_key,
+        };
+
+        match self
+            .publish_manager
+            .submit_job(request, params.cdp_endpoint)
+            .await
+        {
+            Ok(record) => {
+                let payload = serde_json::json!({
+                    "job_id": record.job_id,
+                    "idempotency_key": record.idempotency_key,
+                    "account_id": record.account_id,
+                    "state": record.state,
+                    "deduplicated": record.deduplicated,
+                    "created_at": record.created_at,
+                    "updated_at": record.updated_at,
+                    "message": if record.deduplicated {
+                        "Returning existing publish job matching idempotency_key; duplicate publish prevented."
+                    } else {
+                        "Async publish job submitted. Poll douyin_publish_status with job_id for progress."
+                    },
+                });
+                Self::json_ok(&payload)
+            }
+            Err(err) => Ok(Self::tool_err("publish_submit_failed", err.to_string())),
+        }
+    }
+
+    #[tool(
+        name = "douyin_publish_status",
+        description = "Query persisted status, stage history, human-intervention guidance, diagnostic bundle paths, and optional douyin-open-cli readback for a publish job.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn douyin_publish_status(
+        &self,
+        Parameters(params): Parameters<PublishJobIdParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match self.publish_manager.get_status(&params.job_id).await {
+            Ok(record) => Self::json_ok(&record),
+            Err(err) => Ok(Self::tool_err("publish_status_failed", err.to_string())),
+        }
+    }
+
+    #[tool(
+        name = "douyin_publish_resume",
+        description = "Resume a publish job paused in 'needs_intervention' after completing auth or risk-control verification in the visible browser window (hidden in --read-only mode).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn douyin_publish_resume(
+        &self,
+        Parameters(params): Parameters<PublishJobIdParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if self.read_only {
+            return Ok(Self::tool_err(
+                "read_only_mode",
+                "douyin_publish_resume is disabled in --read-only mode",
+            ));
+        }
+
+        match self.publish_manager.resume_job(&params.job_id).await {
+            Ok(record) => Self::json_ok(&record),
+            Err(err) => Ok(Self::tool_err("publish_resume_failed", err.to_string())),
+        }
+    }
+
+    #[tool(
+        name = "douyin_publish_cancel",
+        description = "Cancel a publish job in a cancellable state (refuses cancelling jobs already in 'publishing' or 'published'; hidden in --read-only mode).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn douyin_publish_cancel(
+        &self,
+        Parameters(params): Parameters<PublishJobIdParams>,
+    ) -> Result<CallToolResult, McpError> {
+        if self.read_only {
+            return Ok(Self::tool_err(
+                "read_only_mode",
+                "douyin_publish_cancel is disabled in --read-only mode",
+            ));
+        }
+
+        match self.publish_manager.cancel_job(&params.job_id).await {
+            Ok(record) => Self::json_ok(&record),
+            Err(err) => Ok(Self::tool_err("publish_cancel_failed", err.to_string())),
+        }
+    }
 }
 
 impl ServerHandler for LocalMcpServer {
@@ -673,5 +899,180 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn publish_mcp_tools_handle_submit_status_cancel_and_read_only_rejection() {
+        use std::collections::VecDeque;
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        use async_trait::async_trait;
+        use douyin_mcp_browser::{
+            BrowserDriver, BrowserDriverFactory, BrowserError, BrowserResult, MockBrowserDriver,
+            MockPageState, PublishJobState, CREATOR_MANAGE_URL, CREATOR_UPLOAD_URL,
+            UPLOAD_INPUT_SELECTOR,
+        };
+
+        struct OneShotFactory(Mutex<VecDeque<MockBrowserDriver>>);
+        #[async_trait]
+        impl BrowserDriverFactory for OneShotFactory {
+            async fn create_driver(
+                &self,
+                _account_id: &AccountId,
+                _profile_dir: &Path,
+                _cdp_endpoint: Option<&str>,
+            ) -> BrowserResult<Box<dyn BrowserDriver>> {
+                let driver = self
+                    .0
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| BrowserError::LaunchFailed("empty".to_string()))?;
+                Ok(Box::new(driver))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let video = dir.path().join("handler_test.mp4");
+        std::fs::write(&video, b"handler-test-video-bytes").unwrap();
+
+        let state_upload =
+            MockPageState::new(CREATOR_UPLOAD_URL, "上传视频").with_selector(UPLOAD_INPUT_SELECTOR);
+        let state_editor = MockPageState::new(
+            CREATOR_UPLOAD_URL,
+            "作品标题 添加作品简介 发文助手 作品未见异常 封面检测通过 发布",
+        )
+        .with_semantic_at("textbox", "填写作品标题", "input:title", 400.0, 200.0)
+        .with_semantic_at("textbox", "添加作品简介", "input:caption", 400.0, 320.0)
+        .with_semantic_at("button", "发布", "btn:publish", 720.0, 820.0);
+        let state_manage = MockPageState::new(CREATOR_MANAGE_URL, "作品管理 发布成功 Handler Test");
+        let driver = MockBrowserDriver::with_state(state_upload);
+        driver.on_upload_transition(state_editor);
+        driver.on_click_transition("btn:publish", state_manage);
+
+        let runner = Arc::new(
+            CliRunner::new(
+                dir.path().join("nonexistent-cli"),
+                "test",
+                None,
+                dir.path(),
+                Duration::from_millis(500),
+            )
+            .unwrap(),
+        );
+        let auth = Arc::new(AuthManager::new(runner.clone(), true));
+        let write_guard = Arc::new(WriteGuard::new(runner.clone(), false));
+        let federation =
+            Arc::new(CloudFederation::connect(None, None, Duration::from_millis(100)).await);
+        let publish_manager = Arc::new(
+            PublishJobManager::new(
+                dir.path(),
+                PublisherConfig::deterministic_fast(),
+                Arc::new(OneShotFactory(Mutex::new(VecDeque::from([driver])))),
+                None,
+            )
+            .unwrap(),
+        );
+        let capabilities = CapabilityMatrix {
+            cli_version: "1.0.12".to_string(),
+            cli_path: dir.path().join("nonexistent-cli").display().to_string(),
+            auth_login: true,
+            auth_status: true,
+            auth_logout: true,
+            video_list: true,
+            video_text: true,
+            user_favorites: true,
+            supports_write_commands: false,
+            discovered_commands: vec![],
+        };
+
+        let server = LocalMcpServer::with_publish_manager(
+            runner.clone(),
+            auth.clone(),
+            write_guard.clone(),
+            federation.clone(),
+            publish_manager.clone(),
+            capabilities.clone(),
+            dir.path().to_path_buf(),
+            false,
+        );
+
+        let submit_res = server
+            .douyin_publish_video(Parameters(PublishVideoParams {
+                account_id: None,
+                video_path: video.display().to_string(),
+                title: "Handler Test".to_string(),
+                caption: "caption".to_string(),
+                hashtags: vec![],
+                visibility: Some(PublishVisibilityParam::Public),
+                idempotency_key: Some("idem-handler-1".to_string()),
+                cdp_endpoint: None,
+            }))
+            .await
+            .unwrap();
+        assert_ne!(submit_res.is_error, Some(true));
+        let submit_json: Value =
+            serde_json::from_str(submit_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        let job_id = submit_json["job_id"].as_str().unwrap().to_string();
+        assert_eq!(submit_json["account_id"], "default");
+        assert_eq!(submit_json["idempotency_key"], "idem-handler-1");
+
+        let settled = publish_manager
+            .wait_for_settled(&job_id, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(settled.state, PublishJobState::Published);
+
+        let status_res = server
+            .douyin_publish_status(Parameters(PublishJobIdParams {
+                job_id: job_id.clone(),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(status_res.is_error, Some(true));
+        let status_json: Value =
+            serde_json::from_str(status_res.content[0].as_text().unwrap().text.as_str()).unwrap();
+        assert_eq!(status_json["state"], "published");
+
+        // Cancel on published job returns tool error.
+        let cancel_res = server
+            .douyin_publish_cancel(Parameters(PublishJobIdParams {
+                job_id: job_id.clone(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cancel_res.is_error, Some(true));
+
+        // Read-only server rejects write publish tools directly.
+        let ro_server = LocalMcpServer::with_publish_manager(
+            runner,
+            auth,
+            write_guard,
+            federation,
+            publish_manager,
+            capabilities,
+            dir.path().to_path_buf(),
+            true,
+        );
+        let ro_submit = ro_server
+            .douyin_publish_video(Parameters(PublishVideoParams {
+                account_id: None,
+                video_path: video.display().to_string(),
+                title: "Blocked".to_string(),
+                caption: String::new(),
+                hashtags: vec![],
+                visibility: None,
+                idempotency_key: None,
+                cdp_endpoint: None,
+            }))
+            .await
+            .unwrap();
+        assert_eq!(ro_submit.is_error, Some(true));
+        assert!(ro_submit.content[0]
+            .as_text()
+            .unwrap()
+            .text
+            .contains("read_only_mode"));
     }
 }

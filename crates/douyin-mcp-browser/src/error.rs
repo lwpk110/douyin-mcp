@@ -54,6 +54,18 @@ pub enum BrowserError {
     #[error("human intervention required: {reason}")]
     NeedsIntervention { reason: String },
 
+    #[error("publish job not found: '{0}'")]
+    JobNotFound(String),
+
+    #[error("illegal publish job state transition: '{from}' -> '{to}'")]
+    InvalidStateTransition { from: String, to: String },
+
+    #[error("invalid publish job operation: {0}")]
+    InvalidJobOperation(String),
+
+    #[error("publish job store error: {0}")]
+    JobStoreError(String),
+
     #[error("browser driver session is closed")]
     Closed,
 
