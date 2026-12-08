@@ -72,7 +72,11 @@ impl PublishJobState {
         match self {
             Self::Pending => matches!(
                 next,
-                Self::AwaitingAuth | Self::Uploading | Self::Cancelled | Self::Failed
+                Self::AwaitingAuth
+                    | Self::Uploading
+                    | Self::NeedsIntervention
+                    | Self::Cancelled
+                    | Self::Failed
             ),
             Self::AwaitingAuth => matches!(
                 next,
@@ -125,6 +129,20 @@ impl PublishJobState {
     /// Whether the job is still active (in-flight or paused for intervention).
     pub const fn is_active(self) -> bool {
         !self.is_terminal()
+    }
+
+    /// Whether the job is actively executing in-flight (not terminal and not
+    /// already paused in `needs_intervention`).
+    pub const fn is_in_flight(self) -> bool {
+        matches!(
+            self,
+            Self::Pending
+                | Self::AwaitingAuth
+                | Self::Uploading
+                | Self::Editing
+                | Self::Checking
+                | Self::Publishing
+        )
     }
 
     /// Whether the job can be cancelled safely (`publishing` and terminal states are excluded).

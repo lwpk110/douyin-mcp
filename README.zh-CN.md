@@ -22,9 +22,10 @@
 |  1. CLI 定位与动态探测（--version、--help、子命令 --help）                          |
 |  2. 凭据隔离：操作系统原生加密存储（或通过 --profile 指定 auth 目录）                |
 |  3. 双通道扫码登录：MCP ImageContent PNG + 127.0.0.1:0/login/<nonce>                |
-|  4. 12 个本地工具：status、auth_{login,complete,logout}、video_{list,text,         |
+|  4. 16 个本地工具：status、auth_{login,complete,logout}、video_{list,text,         |
 |     breakdown}、user_favorites、resolve_share_link、snapshot_{capture,diff}、      |
 |     write_action（仅白名单允许 publish create：preview -> confirm_token -> execute）|
+|     以及 publish_{video,status,resume,cancel}（自托管浏览器异步发布引擎）           |
 |  5. 2 个本地资源：douyin://capabilities、douyin://snapshots/latest                  |
 |                                                                                   |
 |  [隐私边界：绝不向云端传输本地抖音 Token、auth 路径或环境变量]                        |
@@ -51,7 +52,8 @@
 | :--- | :--- |
 | [`crates/douyin-mcp-common`](crates/douyin-mcp-common) | 严格脱敏的共享领域模型（`VideoItem`、`TranscriptResult`、`CapabilityMatrix`、`SnapshotRecord`、`SnapshotDiff`、`SkillSummary`、`CustomPlanRequest`、`ViralBreakdownAnalysis`）及错误类型，零密钥/零 Token 字段。 |
 | [`crates/douyin-mcp-cloud`](crates/douyin-mcp-cloud) | 远程 Streamable HTTP MCP 服务端（`rmcp 3.12.1`、`axum`、`tokio`），提供 Bearer 鉴权（`free` / `pro` / `enterprise`）、同时以工具（`pro_*`）和 MCP Prompts 暴露的 4 个分级 Skill、定制增长计划与五步爆款拆解引擎。 |
-| [`crates/douyin-mcp-local`](crates/douyin-mcp-local) | 本地 stdio MCP 服务端（`rmcp 3.12.1`），暴露 12 个 `douyin_*` 工具与 2 个 `douyin://` 资源，封装 `douyin-open-cli`、双通道扫码登录、WriteGuard、本地快照、支持 3 秒优雅降级的联邦云端客户端，以及用于离线验证的 `mock-douyin-open-cli` 二进制程序。 |
+| [`crates/douyin-mcp-browser`](crates/douyin-mcp-browser) | 自托管 Rust 原生 CDP 浏览器发布引擎（`chromiumoxide`），包含有头模式创作者中心扫码登录嗅探、拟人化交互原语、分层选择器规则集、多账号独立 Profile 与文件锁隔离，以及支持崩溃恢复的 10 状态持久化任务管理器（[ADR-0001](docs/adr/0001-self-hosted-browser-publish-bot.zh-CN.md)）。 |
+| [`crates/douyin-mcp-local`](crates/douyin-mcp-local) | 本地 stdio MCP 服务端（`rmcp 3.12.1`），暴露 16 个 `douyin_*` 工具（含 4 个异步浏览器发布工具）与 2 个 `douyin://` 资源，封装 `douyin-open-cli`、双通道扫码登录、WriteGuard、本地快照、`publish` CLI 子命令、支持 3 秒优雅降级的联邦云端客户端，以及用于离线验证的 `mock-douyin-open-cli` 二进制程序。 |
 
 ---
 
@@ -293,10 +295,45 @@ cargo test -p douyin-mcp-local --test e2e_federation
 | `--data-dir` | `DOUYIN_MCP_DATA_DIR` | 系统本地数据目录 | 覆盖快照与 profile 目录的存储根目录。 |
 | `--cloud-url` | `DOUYIN_PRO_URL` | *（未设置）* | 远程 `douyin-mcp-cloud` 的 `/mcp` URL。 |
 | `--cloud-token` | `DOUYIN_PRO_TOKEN` | *（未设置）* | 访问 `douyin-mcp-cloud` 的 Bearer 订阅 Token。 |
-| `--read-only` | — | `false` | 隐藏并拒绝 `douyin_auth_logout` 与 `douyin_write_action`。 |
+| `--read-only` | — | `false` | 隐藏并拒绝所有写工具（`douyin_auth_logout`、`douyin_write_action`、`douyin_publish_video`、`douyin_publish_resume`、`douyin_publish_cancel`）及写操作 `publish` CLI 子命令（`douyin_publish_status` / `publish status` 仍可只读查询）。 |
 | `--no-browser` | — | `false` | 调用 `douyin_auth_login` 时不自动拉起系统默认浏览器。 |
 | `--cloud-timeout-ms` | — | `3000` | 联邦连接超时毫秒数（最小 `100`）。云端未配置、返回 `401` 或超时时，本地工具仍保持 100% 可用。 |
 | `--cli-timeout-ms` | — | `15000` | 调用本地 `douyin-open-cli` 子进程的超时毫秒数（最小 `500`）。 |
+| — | `DOUYIN_CHROME_PATH` / `DOUYIN_CHROME_BIN` | 自动探测 | 自托管浏览器发布使用的本地 Chrome / Chromium 可执行文件路径覆盖（依次回退至 `CHROME_PATH`、各平台默认安装路径与 `PATH`）。 |
+
+### 自托管浏览器发布 CLI 子命令（`douyin-mcp-local publish`）
+
+除默认 stdio MCP 服务模式外，也可直接通过 `douyin-mcp-local publish` 子命令以有头 Chrome 模式执行抖音创作者中心视频发布（详见 [ADR-0001](docs/adr/0001-self-hosted-browser-publish-bot.zh-CN.md) 与 [`docs/USAGE_GUIDE.zh-CN.md`](docs/USAGE_GUIDE.zh-CN.md#自托管浏览器视频发布)）：
+
+```bash
+# 提交发布任务（按 --account-id 隔离独立 Chrome Profile 并拉起有头浏览器窗口）
+douyin-mcp-local publish start \
+  --account-id creator_main \
+  --video /path/to/demo.mp4 \
+  --title "Rust MCP 自托管发布演示" \
+  --caption "通过拟人化交互自动完成抖音创作者中心视频投稿" \
+  --hashtag Rust --hashtag 抖音创作 \
+  --visibility public
+
+# 可选：接管已打开的 Chrome 调试端口，或提交后立即返回不阻塞等待
+douyin-mcp-local publish start \
+  --account-id creator_main \
+  --video /path/to/demo.mp4 \
+  --title "演示视频" \
+  --cdp-endpoint http://127.0.0.1:9222 \
+  --no-wait
+
+# 查询持久化任务状态、阶段历史、人工介入指引与脱敏诊断包路径
+douyin-mcp-local publish status --job-id <job_id>
+
+# 人工完成扫码登录或滑块验证后，恢复处于 needs_intervention 的任务
+douyin-mcp-local publish resume --job-id <job_id>
+
+# 取消处于可取消状态的任务（拒绝取消 publishing / published 状态）
+douyin-mcp-local publish cancel --job-id <job_id>
+```
+
+> 传入 `--read-only` 会拒绝 `publish start`、`publish resume` 与 `publish cancel`，但仍允许执行只读的 `publish status`。
 
 ---
 
@@ -451,7 +488,7 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --no-browser
 
 ## MCP Tools、Resources 与 Prompts 参考
 
-### 本地工具（`douyin-mcp-local` — 12 个工具）
+### 本地工具（`douyin-mcp-local` — 16 个工具）
 
 | 工具名 | 主要输入参数 | 行为与说明 |
 | :--- | :--- | :--- |
@@ -467,6 +504,10 @@ npx @modelcontextprotocol/inspector ./target/debug/douyin-mcp-local --no-browser
 | `douyin_snapshot_capture` | `cursor?`, `count?`（`1-30`） | 将脱敏的视频互动数据快照持久化到 `<data-dir>/snapshots/`。 |
 | `douyin_snapshot_diff` | `baseline_snapshot_id?`, `current_snapshot_id?` | 对比两期快照（默认对比上一期与最新一期），输出单作品互动增量、`new_video_count` 与 `surging_video_count`。 |
 | `douyin_write_action` | `command`（`["publish", "create"]`）, `payload`, `mode?`（`"preview"` \| `"execute"`）, `confirm_token?` | 双阶段 WriteGuard：`mode="preview"` 执行 `--dry-run` 并签发绑定 `(profile, command, payload)` SHA-256 的 5 分钟一次性 `wct_*` `confirm_token`；`mode="execute"` 消费令牌并执行一次 `--yes`（超时或结果不确定时绝不自动重试）。当开启 `--read-only` 或 `supports_write_commands` 为 `false` 时隐藏。 |
+| `douyin_publish_video` | `video_path` *（必填）*, `title` *（必填）*, `caption?`, `hashtags?`, `visibility?`（`"public"` \| `"friends"` \| `"private"`）, `account_id?`（`"default"`）, `idempotency_key?`, `cdp_endpoint?` | 提交自托管浏览器异步视频发布任务（ADR-0001）。立即返回 `job_id`、`idempotency_key` 与初始状态，自动基于幂等键去重防重发。启用 `--read-only` 时隐藏并拒绝调用。 |
+| `douyin_publish_status` | `job_id` *（必填）* | 只读查询持久化任务状态、状态迁移历史、`intervention_guidance`（人工介入指引）、脱敏诊断包路径与可选非阻塞 `douyin-open-cli` 回查结果。`--read-only` 模式下仍可用。 |
+| `douyin_publish_resume` | `job_id` *（必填）* | 恢复处于 `needs_intervention` 的发布任务（如人工完成扫码登录或风控验证后）。若处于不确定发布后状态（`publishing` / `verifying`），先核查 `/creator-micro/content/manage` 绝不盲目二次点击「发布」。启用 `--read-only` 时隐藏并拒绝调用。 |
+| `douyin_publish_cancel` | `job_id` *（必填）* | 取消处于可取消状态（`pending`..`checking`、`needs_intervention`）的任务；严格拒绝取消 `publishing`、`published`、`failed` 与 `cancelled` 状态。启用 `--read-only` 时隐藏并拒绝调用。 |
 
 ### 云端联邦工具（`douyin-mcp-cloud` — 4 个工具）
 

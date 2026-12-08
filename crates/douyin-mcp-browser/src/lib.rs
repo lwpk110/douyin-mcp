@@ -21,9 +21,10 @@ pub use auth::{
     UPLOAD_INPUT_SELECTOR,
 };
 pub use cdp::{
-    build_launch_args, discover_chrome_binary, validate_cdp_endpoint, BrowserLaunchMode,
-    CdpBrowserDriver, CdpConfig, DEFAULT_NAVIGATION_TIMEOUT, DEFAULT_WINDOW_SIZE, ENV_CHROME_BIN,
-    ENV_CHROME_PATH_FALLBACK,
+    build_launch_args, chrome_binary_names_for, chrome_candidate_paths_for, discover_chrome_binary,
+    discover_chrome_binary_with_lookup, sanitize_cdp_endpoint, validate_cdp_endpoint,
+    BrowserLaunchMode, CdpBrowserDriver, CdpConfig, HostPlatform, DEFAULT_NAVIGATION_TIMEOUT,
+    DEFAULT_WINDOW_SIZE, ENV_CHROME_BIN, ENV_CHROME_PATH, ENV_CHROME_PATH_FALLBACK,
 };
 pub use diagnostics::{
     capture_diagnostic_bundle, sanitize_diagnostic_text, sanitize_url, DiagnosticBundle,
