@@ -1,12 +1,17 @@
-//! Self-hosted, deterministic browser automation driver and Creator Center
-//! authentication sniffer for `douyin-mcp` (ADR-0001 Phase 1).
+//! Self-hosted, deterministic browser automation driver, Creator Center
+//! authentication sniffer, human-like interaction primitives, layered selector
+//! ruleset, and full-chain publish executor for `douyin-mcp` (ADR-0001 Phase 1 & 2).
 
 pub mod auth;
 pub mod cdp;
+pub mod diagnostics;
 pub mod driver;
 pub mod error;
+pub mod human;
 pub mod mock;
 pub mod profile;
+pub mod publisher;
+pub mod selectors;
 
 pub use auth::{
     classify_auth_state, AuthSniffConfig, AuthSniffer, AuthState, CREATOR_UPLOAD_URL,
@@ -17,9 +22,26 @@ pub use cdp::{
     CdpBrowserDriver, CdpConfig, DEFAULT_NAVIGATION_TIMEOUT, DEFAULT_WINDOW_SIZE, ENV_CHROME_BIN,
     ENV_CHROME_PATH_FALLBACK,
 };
+pub use diagnostics::{
+    capture_diagnostic_bundle, sanitize_diagnostic_text, sanitize_url, DiagnosticBundle,
+    DiagnosticMetadata, StepTraceEntry,
+};
 pub use driver::BrowserDriver;
 pub use error::{BrowserError, BrowserResult};
-pub use mock::{MockBrowserDriver, MockPageState};
+pub use human::{
+    generate_mouse_trajectory, is_natural_pause_char, sample_delay_ms, HumanInteractor,
+    HumanPacingConfig, PointerPoint,
+};
+pub use mock::{MockBrowserDriver, MockPageState, MockSemanticElement};
 pub use profile::{
     default_browser_data_dir, AccountId, AccountLockGuard, ProfileManager, MAX_ACCOUNT_ID_LEN,
+};
+pub use publisher::{
+    PublishExecutor, PublishOutcome, PublishProgressEvent, PublishRequest, PublishResult,
+    PublishStage, PublishVisibility, PublisherConfig, ALLOWED_VIDEO_EXTENSIONS, MAX_HASHTAGS,
+    MAX_TITLE_CHARS,
+};
+pub use selectors::{
+    order_candidates_layered, ResolvedElement, SelectorCandidate, SelectorRuleset,
+    CREATOR_MANAGE_URL, CREATOR_MANAGE_URL_MARKER, DEFAULT_RULESET_VERSION,
 };

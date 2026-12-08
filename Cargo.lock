@@ -551,6 +551,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "chromiumoxide",
+ "chrono",
  "directories",
  "fastrand",
  "fs4",
@@ -562,6 +563,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
