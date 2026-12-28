@@ -10,6 +10,8 @@ use content_mcp_core::{
     MediaCache, NodeCapability, NodeMessage, PluginRegistry, SecretCipher, ServerMessage,
     TierExecutor, NODE_PROTOCOL_VERSION,
 };
+use content_mcp_declarative::PluginHotReloader;
+use content_mcp_external_plugin::ExternalPluginManager;
 use content_mcp_plugin_douyin::DouyinPlugin;
 use futures::{SinkExt, StreamExt};
 use tokio::sync::Mutex as AsyncMutex;
@@ -130,6 +132,31 @@ impl NodeRuntime {
             credentials,
             account_locks: Arc::new(StdMutex::new(HashMap::new())),
         })
+    }
+
+    /// Load declarative YAML/JSON plugins from `dir` into this node's registry and return
+    /// a [`PluginHotReloader`] for periodic watching or manual reloads.
+    pub fn load_declarative_dir(&self, dir: PathBuf) -> CoreResult<PluginHotReloader> {
+        let reloader = PluginHotReloader::new(dir, self.registry.clone());
+        let report = reloader.reload_now()?;
+        info!(
+            loaded = ?report.loaded,
+            reloaded = ?report.reloaded,
+            errors = ?report.errors,
+            "node loaded declarative plugins"
+        );
+        Ok(reloader)
+    }
+
+    /// Mount external cross-language MCP plugins defined in a YAML/JSON config file.
+    pub async fn load_external_plugins(
+        &self,
+        config_path: &Path,
+    ) -> CoreResult<ExternalPluginManager> {
+        let mgr = ExternalPluginManager::new();
+        let mounted = mgr.mount_from_file(config_path, &self.registry).await?;
+        info!(plugins = ?mounted, "node mounted external MCP plugins");
+        Ok(mgr)
     }
 
     /// Compute advertised capability snapshot from registered plugins.

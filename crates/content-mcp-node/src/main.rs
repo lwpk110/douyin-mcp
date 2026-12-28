@@ -40,6 +40,14 @@ struct Args {
     /// Whether this node can open headed browsers for interactive auth/L3 automation.
     #[arg(long, default_value_t = true)]
     headed_browser: bool,
+
+    /// Optional directory containing hot-reloadable YAML/JSON declarative plugins.
+    #[arg(long, env = "CONTENT_MCP_DECLARATIVE_DIR")]
+    declarative_dir: Option<PathBuf>,
+
+    /// Optional YAML/JSON config file mounting external cross-language MCP plugins.
+    #[arg(long, env = "CONTENT_MCP_EXTERNAL_PLUGINS_CONFIG")]
+    external_plugins_config: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -64,6 +72,23 @@ async fn main() -> anyhow::Result<()> {
 
     let runtime = NodeRuntime::with_default_plugins(config)?;
     let cancel = CancellationToken::new();
+
+    if let Some(dir) = args.declarative_dir {
+        let reloader = runtime.load_declarative_dir(dir)?;
+        let watch_cancel = cancel.child_token();
+        tokio::spawn(async move {
+            reloader
+                .watch_until_cancelled(Duration::from_secs(5), watch_cancel)
+                .await;
+        });
+    }
+
+    let ext_mgr = if let Some(cfg_path) = args.external_plugins_config {
+        Some(runtime.load_external_plugins(&cfg_path).await?)
+    } else {
+        None
+    };
+
     let cancel_sig = cancel.clone();
     tokio::spawn(async move {
         let _ = tokio::signal::ctrl_c().await;
@@ -71,5 +96,8 @@ async fn main() -> anyhow::Result<()> {
     });
 
     runtime.run_until_cancelled(cancel).await;
+    if let Some(mgr) = ext_mgr {
+        mgr.shutdown_all().await;
+    }
     Ok(())
 }

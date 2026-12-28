@@ -1,9 +1,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use content_mcp_core::PluginRegistry;
-use content_mcp_server::{spawn_control_plane, ContentMcpServer, ControlPlaneState, NodeHub};
+use content_mcp_declarative::PluginHotReloader;
+use content_mcp_external_plugin::ExternalPluginManager;
+use content_mcp_server::{
+    spawn_control_plane_with_options, ContentMcpServer, ControlPlaneOptions, ControlPlaneState,
+    NodeHub,
+};
 use content_mcp_storage::{SqliteStorage, Storage};
 use rmcp::{transport::io::stdio, ServiceExt};
 use tracing_subscriber::EnvFilter;
@@ -38,6 +44,18 @@ struct Args {
     /// Optional bootstrap tenant API key registered on startup.
     #[arg(long, env = "CONTENT_MCP_BOOTSTRAP_API_KEY")]
     bootstrap_api_key: Option<String>,
+
+    /// Optional directory containing hot-reloadable YAML/JSON declarative plugins.
+    #[arg(long, env = "CONTENT_MCP_DECLARATIVE_DIR")]
+    declarative_dir: Option<PathBuf>,
+
+    /// Optional YAML/JSON config file mounting external cross-language MCP plugins.
+    #[arg(long, env = "CONTENT_MCP_EXTERNAL_PLUGINS_CONFIG")]
+    external_plugins_config: Option<PathBuf>,
+
+    /// Polling interval in seconds for hot-reloading declarative plugins.
+    #[arg(long, default_value_t = 5)]
+    reload_interval_secs: u64,
 }
 
 #[tokio::main]
@@ -63,25 +81,43 @@ async fn main() -> anyhow::Result<()> {
     let registry = PluginRegistry::new();
 
     if args.stdio {
-        let state = Arc::new(ControlPlaneState {
-            storage: Arc::clone(&storage),
-            hub: NodeHub::new(storage),
-            registry,
-            node_token: args.node_token,
-            default_tenant_id: args.bootstrap_tenant,
+        let reloader = args.declarative_dir.map(|dir| {
+            let r = PluginHotReloader::new(dir, registry.clone());
+            let _ = r.reload_now();
+            r
         });
+        let external_manager = ExternalPluginManager::new();
+        if let Some(ref cfg) = args.external_plugins_config {
+            let _ = external_manager.mount_from_file(cfg, &registry).await;
+        }
+        let state = Arc::new(ControlPlaneState::with_extensions(
+            Arc::clone(&storage),
+            NodeHub::new(storage),
+            registry,
+            args.node_token,
+            args.bootstrap_tenant,
+            reloader,
+            external_manager,
+        ));
         let server = ContentMcpServer::new(state);
         let running = server.serve(stdio()).await?;
         running.waiting().await?;
         return Ok(());
     }
 
-    let handle = spawn_control_plane(
+    let options = ControlPlaneOptions {
+        declarative_dir: args.declarative_dir,
+        external_plugins_config: args.external_plugins_config,
+        reload_interval: Some(Duration::from_secs(args.reload_interval_secs.max(1))),
+    };
+
+    let handle = spawn_control_plane_with_options(
         &args.bind,
         storage,
         registry,
         args.node_token,
         args.bootstrap_tenant,
+        options,
     )
     .await?;
 

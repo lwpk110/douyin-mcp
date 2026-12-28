@@ -1,0 +1,24 @@
+[package]
+name = "content-mcp-external-plugin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "External cross-language MCP plugin runtime supporting stdio subprocess and Streamable HTTP transports (ADR-0002 Phase 2)"
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+content-mcp-core = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }
