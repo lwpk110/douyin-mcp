@@ -5,6 +5,11 @@ members = [
     "crates/douyin-mcp-browser",
     "crates/douyin-mcp-cloud",
     "crates/douyin-mcp-local",
+    "crates/content-mcp-core",
+    "crates/content-mcp-storage",
+    "crates/content-mcp-plugin-douyin",
+    "crates/content-mcp-node",
+    "crates/content-mcp-server",
 ]
 
 [workspace.package]
@@ -17,14 +22,24 @@ repository = "https://github.com/lwpk110/douyin-mcp"
 [workspace.dependencies]
 douyin-mcp-common = { path = "crates/douyin-mcp-common" }
 douyin-mcp-browser = { path = "crates/douyin-mcp-browser" }
+content-mcp-core = { path = "crates/content-mcp-core" }
+content-mcp-storage = { path = "crates/content-mcp-storage" }
+content-mcp-plugin-douyin = { path = "crates/content-mcp-plugin-douyin" }
+content-mcp-node = { path = "crates/content-mcp-node" }
+content-mcp-server = { path = "crates/content-mcp-server" }
+aes-gcm = "0.10"
 async-trait = "0.1"
 chromiumoxide = { version = "0.9", default-features = false, features = ["bytes"] }
 fastrand = "2"
 fs4 = "1"
+hex = "0.4"
 rmcp = { version = "3.12.1", default-features = false }
 axum = "0.8"
 http = "1"
+rusqlite = { version = "0.32", features = ["bundled", "chrono", "serde_json"] }
+serde_yaml = "0.9"
 tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.26" }
 tokio-util = "0.7"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "charset", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

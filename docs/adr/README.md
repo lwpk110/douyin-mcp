@@ -34,3 +34,4 @@ Proposed -> Accepted -> Deprecated | Superseded
 | ID | Title / 标题 | Status | Date | Docs |
 | :--- | :--- | :--- | :--- | :--- |
 | ADR-0001 | Self-Hosted Browser Publish Bot / 自托管抖音浏览器发布 Bot 架构设计 | `Accepted` | 2026-12-08 | [简体中文](0001-self-hosted-browser-publish-bot.zh-CN.md) \| [English](0001-self-hosted-browser-publish-bot.md) |
+| ADR-0002 | Multi-Platform Content MCP & Web-to-MCP Framework / 多平台内容 MCP 与通用 Web-to-MCP 插件化框架 | `Accepted` | 2026-12-28 | [简体中文](0002-multi-platform-content-mcp-and-web-to-mcp.zh-CN.md) |
