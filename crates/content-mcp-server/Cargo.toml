@@ -44,7 +44,10 @@ uuid = { workspace = true }
 [dev-dependencies]
 async-trait = { workspace = true }
 content-mcp-node = { workspace = true }
+content-mcp-plugin-baijiahao = { workspace = true }
 content-mcp-plugin-douyin = { workspace = true }
+content-mcp-plugin-wechat = { workspace = true }
+content-mcp-plugin-xiaohongshu = { workspace = true }
 douyin-mcp-browser = { workspace = true }
 reqwest = { workspace = true }
 rmcp = { workspace = true, features = [

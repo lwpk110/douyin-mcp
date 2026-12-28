@@ -1,14 +1,116 @@
-# douyin-mcp
+# content-mcp (`douyin-mcp`)
 
 English | [简体中文](README.zh-CN.md)
 
-Rust federated Model Context Protocol (MCP) workspace for the official Douyin CLI (`douyin-open-cli 1.0.12+`), pairing a **local stdio official bridge** (`douyin-mcp-local`) with a **remote VPS value-add Streamable HTTP server** (`douyin-mcp-cloud`).
+Multi-platform **Content Platform MCP + Web-to-MCP** Rust workspace (ADR-0002) with a **control-plane MCP server** (`content-mcp-server`), **outbound reverse-WebSocket execution node** (`content-mcp-node`), **5 built-in platform plugins**, **declarative YAML/JSON hot-reload engine**, **Web-to-MCP recorder/refiner**, **external MCP plugin mounting**, and the backwards-compatible **`douyin-mcp-local`** bridge.
 
 > **User & Scenario Guide**: For full client integration steps and 6 real-world Douyin scenario playbooks, see [`docs/USAGE_GUIDE.md`](docs/USAGE_GUIDE.md) ([简体中文](docs/USAGE_GUIDE.zh-CN.md)).
 
 ---
 
-## Federated Architecture
+## Content Platform MCP + Web-to-MCP Architecture (Phase 1–3)
+
+```text
++---------------------------------------------------------------------------------+
+| MCP Hosts (Claude Desktop / Cursor / Cherry Studio / Custom Agents)             |
++----------------------------------------+----------------------------------------+
+                                         | Streamable HTTP / SSE (Bearer API Key)
+                                         | or stdio (--stdio)
+                                         v
++---------------------------------------------------------------------------------+
+| content-mcp-server (Control Plane + Node Hub + SQLite Storage)                  |
+|  - Unified Tools: platform_list, plugin_list, node_list, account_auth_{start,   |
+|    status}, content_publish{,_status,_resume,_cancel}, legacy douyin_* aliases  |
+|  - Web-to-MCP Tools: recorder_session_{start,stop}, recorder_export_template,   |
+|    plugin_declarative_{validate,register,reload}                                |
+|  - Account-to-Node Affinity, Idempotency Key Deduplication, Serial Account Lock |
++----------------------------------------+----------------------------------------+
+                                         ^ Outbound Reverse WebSocket (/ws/node)
+                                         |
++---------------------------------------------------------------------------------+
+| content-mcp-node (Execution Node — Isolated 0700 Profiles & AES-256-GCM Creds)  |
+|  - Built-in Plugins: douyin, xiaohongshu (xhs), baijiahao (bjh),                |
+|    wechat_mp (mp), wechat_channels (channels/sph)                               |
+|  - Three-Tier Executor: L1 Official API -> L2 Network Protocol -> L3 CDP DOM    |
+|  - Hard Compliance Rule: Captcha / SMS / Risk Control => NeedsIntervention      |
+|    (never bypass, never auto-fallback on InterventionRequired)                  |
+|  - Extensions: Declarative YAML/JSON Hot-Reload + External MCP (stdio / HTTP)   |
++---------------------------------------------------------------------------------+
+```
+
+### Built-in Platform Matrix
+
+| Platform | ID (Aliases) | Video | ImageText | Article | Modes | Tiers |
+| :--- | :--- | :---: | :---: | :---: | :--- | :--- |
+| **Douyin (抖音)** | `douyin` (`dy`) | ✅ | ✅ (decl) | — | `publish_now` | L1 (read-only) → L3 CDP DOM |
+| **Xiaohongshu (小红书)** | `xiaohongshu` (`xhs`) | ✅ | ✅ | — | `publish_now`, `draft`, `scheduled` | L2 Protocol → L3 CDP DOM |
+| **Baijiahao (百家号)** | `baijiahao` (`bjh`) | ✅ | ✅ | ✅ (MD/HTML) | `publish_now`, `draft`, `scheduled` | L2 Protocol → L3 CDP DOM |
+| **WeChat Official Account (微信公众号)** | `wechat_mp` (`mp`) | — | ✅ | ✅ (WeChat HTML) | `publish_now`, `draft`, `scheduled` | L1 OpenAPI → L2 Protocol → L3 CDP DOM |
+| **WeChat Channels (微信视频号)** | `wechat_channels` (`channels`, `sph`) | ✅ | ✅ | — | `publish_now`, `draft`, `scheduled` | L2 Protocol → L3 CDP DOM |
+
+### Workspace Crates (Phase 1–3)
+
+| Crate | Role |
+| :--- | :--- |
+| `content-mcp-core` | Domain models (`ContentKind`, `PublishMode`, `ExecutionTier`), `PlatformPlugin` trait, `TierExecutor`, `PluginRegistry`, `MediaCache`, `SecretCipher` (AES-256-GCM), `resolve_platform_alias`. |
+| `content-mcp-storage` | SQLite persistence (`tenants`, `api_keys`, `nodes`, `accounts`, `auth_sessions`, `publish_tasks`). |
+| `content-mcp-server` | Control-plane MCP server (Streamable HTTP/SSE + stdio) and reverse-WS `NodeHub`. |
+| `content-mcp-node` | Execution node registering all 5 built-in plugins, declarative packs, and external MCP plugins. |
+| `content-mcp-plugin-douyin` | Douyin plugin wrapping `douyin-mcp-browser`. |
+| `content-mcp-plugin-xiaohongshu` | Xiaohongshu (`xhs`) plugin with L2 protocol, L3 DOM fallback, `0700` profiles, and intervention pause/resume. |
+| `content-mcp-plugin-baijiahao` | Baijiahao (`bjh`) plugin with `Article` Markdown/HTML normalization, embedded media, L2/L3 fallback. |
+| `content-mcp-plugin-wechat` | `WechatMpPlugin` (`mp`, L1 official OpenAPI + L2/L3 fallback) and `WechatChannelsPlugin` (`channels`/`sph`). |
+| `content-mcp-declarative` | Hot-reloadable YAML/JSON declarative plugin engine (L2 protocol + L3 DOM fallback). |
+| `content-mcp-recorder` | Web-to-MCP recording, HAR/CDP ingestion, refinement, and static/dry-run verification. |
+| `content-mcp-external-plugin` | Out-of-process external MCP plugin mounting over `stdio` and Streamable HTTP. |
+| `douyin-mcp-common` / `browser` / `cloud` / `local` | Existing Douyin official CLI bridge, browser publish engine, and cloud value-add server (100% backwards-compatible). |
+
+### Build & Run (Multi-Platform Control Plane + Node)
+
+> Note: Requires Rust `1.88+` (e.g. `cargo +1.93.0` if an older default toolchain is installed).
+
+```bash
+# Build entire workspace
+cargo build --workspace
+
+# 1. Start control plane (Streamable HTTP /mcp + reverse WS /ws/node)
+cargo run -p content-mcp-server -- \
+  --bind 127.0.0.1:8080 \
+  --db-path ./content-mcp.db \
+  --node-token dev-node-token \
+  --bootstrap-tenant default \
+  --bootstrap-api-key sk-demo-key \
+  --declarative-dir ./examples/plugins
+
+# 2. Start execution node (connects outbound to /ws/node with all 5 built-in plugins)
+cargo run -p content-mcp-node -- \
+  --server-url ws://127.0.0.1:8080/ws/node \
+  --node-id local-node-1 \
+  --token dev-node-token
+
+# Optional: configure WeChat Official Account L1 OpenAPI on the node
+WECHAT_MP_APP_ID=wx_xxx WECHAT_MP_APP_SECRET=sec_xxx \
+  cargo run -p content-mcp-node -- --server-url ws://127.0.0.1:8080/ws/node --token dev-node-token
+
+# 3. Legacy standalone Douyin bridge (still fully supported)
+cargo run -p douyin-mcp-local -- --profile default
+```
+
+### Web-to-MCP Quickstart (Record → Refine → Hot-Reload)
+
+```text
+1. recorder_session_start({ "target_url": "https://cms.example.com" })
+2. recorder_session_stop({ "session_id": "...", "har_json": "..." })
+3. recorder_export_template({ "session_id": "...", "plugin_id": "my_cms", "display_name": "My CMS", "format": "yaml" })
+4. plugin_declarative_validate({ "manifest": "<yaml>", "sample_input": { "title": "Hello" } })
+5. plugin_declarative_register({ "manifest": "<yaml>", "persist": true })
+```
+
+See [`examples/plugins/generic-cms.yaml`](examples/plugins/generic-cms.yaml) for a complete declarative plugin manifest example. External MCP plugins can be mounted via `--external-plugins-config <file.yaml>` on either `content-mcp-server` or `content-mcp-node`.
+
+---
+
+## Legacy Federated Architecture (`douyin-mcp-local` + `douyin-mcp-cloud`)
 
 ```text
 +-----------------------------------------------------------------------------------+

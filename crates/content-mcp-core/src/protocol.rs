@@ -148,3 +148,16 @@ pub fn legacy_tool_aliases() -> &'static [LegacyToolAlias] {
 pub fn resolve_legacy_tool_alias(name: &str) -> Option<&'static LegacyToolAlias> {
     LEGACY_ALIASES.iter().find(|a| a.legacy_name == name)
 }
+
+/// Normalize platform aliases (e.g. `xhs` -> `xiaohongshu`, `bjh` -> `baijiahao`,
+/// `mp` -> `wechat_mp`, `channels`/`sph` -> `wechat_channels`, `dy` -> `douyin`).
+pub fn resolve_platform_alias(raw: &str) -> &str {
+    match raw.trim() {
+        "dy" | "douyin" => "douyin",
+        "xhs" | "xiaohongshu" => "xiaohongshu",
+        "bjh" | "baijiahao" => "baijiahao",
+        "mp" | "wechat_mp" => "wechat_mp",
+        "channels" | "sph" | "wechat_channels" => "wechat_channels",
+        other => other,
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "content-mcp-plugin-xiaohongshu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Xiaohongshu (小红书) built-in PlatformPlugin with L2 protocol and L3 CDP DOM fallback"
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+content-mcp-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,19 @@
+[package]
+name = "content-mcp-plugin-baijiahao"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Baijiahao (百家号) built-in PlatformPlugin with Article/ImageText/Video, L2 protocol, and L3 DOM fallback"
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+content-mcp-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

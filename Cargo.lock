@@ -533,7 +533,10 @@ dependencies = [
  "content-mcp-core",
  "content-mcp-declarative",
  "content-mcp-external-plugin",
+ "content-mcp-plugin-baijiahao",
  "content-mcp-plugin-douyin",
+ "content-mcp-plugin-wechat",
+ "content-mcp-plugin-xiaohongshu",
  "directories",
  "futures",
  "serde",
@@ -546,6 +549,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "content-mcp-plugin-baijiahao"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "content-mcp-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "content-mcp-plugin-douyin"
 version = "0.1.0"
 dependencies = [
@@ -553,6 +570,37 @@ dependencies = [
  "chrono",
  "content-mcp-core",
  "douyin-mcp-browser",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "content-mcp-plugin-wechat"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "content-mcp-core",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "content-mcp-plugin-xiaohongshu"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "content-mcp-core",
  "serde",
  "serde_json",
  "tempfile",
@@ -591,7 +639,10 @@ dependencies = [
  "content-mcp-declarative",
  "content-mcp-external-plugin",
  "content-mcp-node",
+ "content-mcp-plugin-baijiahao",
  "content-mcp-plugin-douyin",
+ "content-mcp-plugin-wechat",
+ "content-mcp-plugin-xiaohongshu",
  "content-mcp-recorder",
  "content-mcp-storage",
  "douyin-mcp-browser",
