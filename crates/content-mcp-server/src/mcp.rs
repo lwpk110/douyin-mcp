@@ -4,8 +4,9 @@ use std::sync::{Arc, RwLock};
 use axum::http::request::Parts;
 use chrono::Utc;
 use content_mcp_core::{
-    resolve_legacy_tool_alias, ContentKind, ContentPublishRequest, ExecutionTier, MediaRef,
-    PluginRegistry, PublishMode, PublishTaskRecord, PublishTaskStatus, ToolDescriptor,
+    resolve_legacy_tool_alias, resolve_platform_alias, ContentKind, ContentPublishRequest,
+    ExecutionTier, MediaRef, PluginRegistry, PublishMode, PublishTaskRecord, PublishTaskStatus,
+    ToolDescriptor,
 };
 use content_mcp_declarative::{DeclarativePlugin, DeclarativePluginManifest, PluginHotReloader};
 use content_mcp_external_plugin::ExternalPluginManager;
@@ -214,8 +215,32 @@ impl ContentMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn platform_list(&self) -> Result<CallToolResult, McpError> {
-        let platforms = self.state.registry.list_descriptors();
+        let mut platforms = self.state.registry.list_descriptors();
+        let mut seen: BTreeSet<String> = platforms.iter().map(|p| p.id.clone()).collect();
         let nodes = self.state.storage.list_nodes().await.unwrap_or_default();
+        for node in &nodes {
+            for pid in &node.capability.platforms {
+                if seen.insert(pid.clone()) {
+                    let tools: Vec<ToolDescriptor> = node
+                        .capability
+                        .custom_tools
+                        .iter()
+                        .filter(|t| t.platform == *pid)
+                        .cloned()
+                        .collect();
+                    platforms.push(content_mcp_core::PlatformDescriptor {
+                        id: pid.clone(),
+                        display_name: pid.clone(),
+                        kind: content_mcp_core::PluginKind::BuiltinRust,
+                        supported_kinds: default_kinds_for_platform(pid),
+                        supported_tiers: node.capability.supported_tiers.clone(),
+                        supports_draft: pid != "douyin",
+                        supports_schedule: pid != "douyin",
+                        tools,
+                    });
+                }
+            }
+        }
         let legacy_aliases: Vec<Value> = content_mcp_core::legacy_tool_aliases()
             .iter()
             .map(|a| {
@@ -259,10 +284,11 @@ impl ContentMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let tenant_id = self.tenant_id_from_context(&context);
+        let platform = resolve_platform_alias(&params.platform).to_string();
         let existing = self
             .state
             .storage
-            .get_account(&tenant_id, &params.account_id, &params.platform)
+            .get_account(&tenant_id, &params.account_id, &platform)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
@@ -271,12 +297,7 @@ impl ContentMcpServer {
             .as_deref()
             .or_else(|| existing.as_ref().map(|a| a.node_id.as_str()));
 
-        let node_id = match self
-            .state
-            .hub
-            .select_node(&params.platform, preferred_node)
-            .await
-        {
+        let node_id = match self.state.hub.select_node(&platform, preferred_node).await {
             Ok(id) => id,
             Err(e) => return Ok(Self::json_err("node_unavailable", e.to_string())),
         };
@@ -284,13 +305,13 @@ impl ContentMcpServer {
         let _ = self
             .state
             .storage
-            .bind_account(&tenant_id, &params.account_id, &params.platform, &node_id)
+            .bind_account(&tenant_id, &params.account_id, &platform, &node_id)
             .await;
 
         let lock = self
             .state
             .hub
-            .account_lock(&tenant_id, &params.platform, &params.account_id);
+            .account_lock(&tenant_id, &platform, &params.account_id);
         let _guard = lock.lock().await;
 
         let auth_session_id = Uuid::new_v4().to_string();
@@ -301,7 +322,7 @@ impl ContentMcpServer {
                 &node_id,
                 &tenant_id,
                 &params.account_id,
-                &params.platform,
+                &platform,
                 &auth_session_id,
             )
             .await
@@ -377,6 +398,7 @@ impl ContentMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let tenant_id = self.tenant_id_from_context(&context);
+        let platform = resolve_platform_alias(&params.platform).to_string();
         let idempotency_key = params
             .idempotency_key
             .clone()
@@ -398,7 +420,7 @@ impl ContentMcpServer {
         let bound_node = self
             .state
             .storage
-            .get_account(&tenant_id, &params.account_id, &params.platform)
+            .get_account(&tenant_id, &params.account_id, &platform)
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?
             .map(|a| a.node_id);
@@ -406,7 +428,7 @@ impl ContentMcpServer {
         let node_id = match self
             .state
             .hub
-            .select_node(&params.platform, bound_node.as_deref())
+            .select_node(&platform, bound_node.as_deref())
             .await
         {
             Ok(id) => id,
@@ -417,7 +439,7 @@ impl ContentMcpServer {
             let _ = self
                 .state
                 .storage
-                .bind_account(&tenant_id, &params.account_id, &params.platform, &node_id)
+                .bind_account(&tenant_id, &params.account_id, &platform, &node_id)
                 .await;
         }
 
@@ -425,7 +447,7 @@ impl ContentMcpServer {
         let req = ContentPublishRequest {
             tenant_id: tenant_id.clone(),
             account_id: params.account_id.clone(),
-            platform: params.platform.clone(),
+            platform: platform.clone(),
             kind: params.kind,
             title: params.title,
             description: params.description,
@@ -443,7 +465,7 @@ impl ContentMcpServer {
             task_id: task_id.clone(),
             tenant_id: tenant_id.clone(),
             account_id: params.account_id.clone(),
-            platform: params.platform.clone(),
+            platform: platform.clone(),
             node_id: Some(node_id.clone()),
             idempotency_key,
             kind: params.kind,
@@ -464,7 +486,7 @@ impl ContentMcpServer {
         let lock = self
             .state
             .hub
-            .account_lock(&tenant_id, &params.platform, &params.account_id);
+            .account_lock(&tenant_id, &platform, &params.account_id);
         let _guard = lock.lock().await;
 
         match self
@@ -651,7 +673,33 @@ impl ContentMcpServer {
         annotations(read_only_hint = true, open_world_hint = false)
     )]
     async fn plugin_list(&self) -> Result<CallToolResult, McpError> {
-        let local_plugins = self.state.registry.list_descriptors();
+        let mut local_plugins = self.state.registry.list_descriptors();
+        let mut seen_plugins: BTreeSet<String> =
+            local_plugins.iter().map(|p| p.id.clone()).collect();
+        let nodes = self.state.storage.list_nodes().await.unwrap_or_default();
+        for node in &nodes {
+            for pid in &node.capability.platforms {
+                if seen_plugins.insert(pid.clone()) {
+                    let tools: Vec<ToolDescriptor> = node
+                        .capability
+                        .custom_tools
+                        .iter()
+                        .filter(|t| t.platform == *pid)
+                        .cloned()
+                        .collect();
+                    local_plugins.push(content_mcp_core::PlatformDescriptor {
+                        id: pid.clone(),
+                        display_name: pid.clone(),
+                        kind: content_mcp_core::PluginKind::BuiltinRust,
+                        supported_kinds: default_kinds_for_platform(pid),
+                        supported_tiers: node.capability.supported_tiers.clone(),
+                        supports_draft: pid != "douyin",
+                        supports_schedule: pid != "douyin",
+                        tools,
+                    });
+                }
+            }
+        }
         let node_tools = self.state.hub.list_node_tools().await;
         let mut all_tools = self.state.registry.list_all_tools();
         let mut seen: BTreeSet<String> = all_tools.iter().map(|t| t.name.clone()).collect();
@@ -897,6 +945,21 @@ impl ContentMcpServer {
             Ok(report) => Self::json_ok(&report),
             Err(e) => Ok(Self::json_err("reload_failed", e.to_string())),
         }
+    }
+}
+
+fn default_kinds_for_platform(platform: &str) -> Vec<ContentKind> {
+    match resolve_platform_alias(platform) {
+        "douyin" => vec![ContentKind::Video, ContentKind::ImageText],
+        "xiaohongshu" => vec![ContentKind::ImageText, ContentKind::Video],
+        "baijiahao" => vec![
+            ContentKind::Article,
+            ContentKind::ImageText,
+            ContentKind::Video,
+        ],
+        "wechat_mp" => vec![ContentKind::Article, ContentKind::ImageText],
+        "wechat_channels" => vec![ContentKind::Video, ContentKind::ImageText],
+        _ => vec![ContentKind::Article, ContentKind::ImageText],
     }
 }
 

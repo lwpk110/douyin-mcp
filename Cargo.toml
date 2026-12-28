@@ -8,6 +8,9 @@ members = [
     "crates/content-mcp-core",
     "crates/content-mcp-storage",
     "crates/content-mcp-plugin-douyin",
+    "crates/content-mcp-plugin-xiaohongshu",
+    "crates/content-mcp-plugin-baijiahao",
+    "crates/content-mcp-plugin-wechat",
     "crates/content-mcp-declarative",
     "crates/content-mcp-recorder",
     "crates/content-mcp-external-plugin",
@@ -28,6 +31,9 @@ douyin-mcp-browser = { path = "crates/douyin-mcp-browser" }
 content-mcp-core = { path = "crates/content-mcp-core" }
 content-mcp-storage = { path = "crates/content-mcp-storage" }
 content-mcp-plugin-douyin = { path = "crates/content-mcp-plugin-douyin" }
+content-mcp-plugin-xiaohongshu = { path = "crates/content-mcp-plugin-xiaohongshu" }
+content-mcp-plugin-baijiahao = { path = "crates/content-mcp-plugin-baijiahao" }
+content-mcp-plugin-wechat = { path = "crates/content-mcp-plugin-wechat" }
 content-mcp-declarative = { path = "crates/content-mcp-declarative" }
 content-mcp-recorder = { path = "crates/content-mcp-recorder" }
 content-mcp-external-plugin = { path = "crates/content-mcp-external-plugin" }

@@ -6,13 +6,16 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use content_mcp_core::{
-    ensure_private_dir, redact_sensitive, write_private_file, CoreError, CoreResult, ExecutionTier,
-    MediaCache, NodeCapability, NodeMessage, PluginRegistry, SecretCipher, ServerMessage,
-    TierExecutor, NODE_PROTOCOL_VERSION,
+    ensure_private_dir, redact_sensitive, resolve_platform_alias, write_private_file, CoreError,
+    CoreResult, ExecutionTier, MediaCache, NodeCapability, NodeMessage, PluginRegistry,
+    SecretCipher, ServerMessage, TierExecutor, NODE_PROTOCOL_VERSION,
 };
 use content_mcp_declarative::PluginHotReloader;
 use content_mcp_external_plugin::ExternalPluginManager;
+use content_mcp_plugin_baijiahao::BaijiahaoPlugin;
 use content_mcp_plugin_douyin::DouyinPlugin;
+use content_mcp_plugin_wechat::{WechatChannelsPlugin, WechatMpOfficialConfig, WechatMpPlugin};
+use content_mcp_plugin_xiaohongshu::XiaohongshuPlugin;
 use futures::{SinkExt, StreamExt};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_tungstenite::{
@@ -100,7 +103,8 @@ pub struct NodeRuntime {
 }
 
 impl NodeRuntime {
-    /// Create a node runtime with the default built-in Douyin plugin registered.
+    /// Create a node runtime with all 5 default built-in platform plugins registered:
+    /// `douyin`, `xiaohongshu`, `baijiahao`, `wechat_mp`, and `wechat_channels`.
     pub fn with_default_plugins(config: NodeConfig) -> CoreResult<Self> {
         ensure_private_dir(&config.data_dir)?;
         let media_cache = Arc::new(MediaCache::new(config.data_dir.join("media_cache"))?);
@@ -110,7 +114,29 @@ impl NodeRuntime {
             config.data_dir.clone(),
             Arc::clone(&media_cache),
         )?);
+        let xiaohongshu = Arc::new(XiaohongshuPlugin::with_default_drivers(
+            config.data_dir.clone(),
+            Arc::clone(&media_cache),
+        )?);
+        let baijiahao = Arc::new(BaijiahaoPlugin::with_default_drivers(
+            config.data_dir.clone(),
+            Arc::clone(&media_cache),
+        )?);
+        let wechat_mp_cfg = load_wechat_mp_env_config();
+        let wechat_mp = Arc::new(WechatMpPlugin::with_default_drivers(
+            config.data_dir.clone(),
+            Arc::clone(&media_cache),
+            wechat_mp_cfg,
+        )?);
+        let wechat_channels = Arc::new(WechatChannelsPlugin::with_default_drivers(
+            config.data_dir.clone(),
+            Arc::clone(&media_cache),
+        )?);
         registry.register_plugin(douyin)?;
+        registry.register_plugin(xiaohongshu)?;
+        registry.register_plugin(baijiahao)?;
+        registry.register_plugin(wechat_mp)?;
+        registry.register_plugin(wechat_channels)?;
         Ok(Self {
             config,
             registry,
@@ -337,9 +363,10 @@ impl NodeRuntime {
                 platform,
                 auth_session_id,
             } => {
-                let lock = self.account_lock(&platform, &account_id);
+                let canonical = resolve_platform_alias(&platform);
+                let lock = self.account_lock(canonical, &account_id);
                 let _guard = lock.lock().await;
-                let resp = match self.registry.get_plugin(&platform) {
+                let resp = match self.registry.get_plugin(canonical) {
                     Some(plugin) => {
                         match plugin
                             .start_auth(
@@ -375,7 +402,8 @@ impl NodeRuntime {
                 platform,
                 auth_session_id,
             } => {
-                let resp = match self.registry.get_plugin(&platform) {
+                let canonical = resolve_platform_alias(&platform);
+                let resp = match self.registry.get_plugin(canonical) {
                     Some(plugin) => match plugin.auth_status(&auth_session_id).await {
                         Ok(session) => NodeMessage::AuthResult {
                             request_id,
@@ -401,9 +429,10 @@ impl NodeRuntime {
                 task_id,
                 request,
             } => {
-                let lock = self.account_lock(&request.platform, &request.account_id);
+                let canonical = resolve_platform_alias(&request.platform);
+                let lock = self.account_lock(canonical, &request.account_id);
                 let _guard = lock.lock().await;
-                let resp = match self.registry.get_plugin(&request.platform) {
+                let resp = match self.registry.get_plugin(canonical) {
                     Some(plugin) => {
                         match TierExecutor::execute_publish(plugin.as_ref(), &task_id, &request)
                             .await
@@ -437,9 +466,10 @@ impl NodeRuntime {
                 account_id,
                 task_id,
             } => {
-                let lock = self.account_lock(&platform, &account_id);
+                let canonical = resolve_platform_alias(&platform);
+                let lock = self.account_lock(canonical, &account_id);
                 let _guard = lock.lock().await;
-                let resp = match self.registry.get_plugin(&platform) {
+                let resp = match self.registry.get_plugin(canonical) {
                     Some(plugin) => match plugin.resume_publish(&task_id).await {
                         Ok(result) => NodeMessage::TaskResult {
                             request_id,
@@ -466,9 +496,10 @@ impl NodeRuntime {
                 account_id,
                 task_id,
             } => {
-                let lock = self.account_lock(&platform, &account_id);
+                let canonical = resolve_platform_alias(&platform);
+                let lock = self.account_lock(canonical, &account_id);
                 let _guard = lock.lock().await;
-                let resp = match self.registry.get_plugin(&platform) {
+                let resp = match self.registry.get_plugin(canonical) {
                     Some(plugin) => match plugin.cancel_publish(&task_id).await {
                         Ok(result) => NodeMessage::TaskResult {
                             request_id,
@@ -495,7 +526,8 @@ impl NodeRuntime {
                 tool_name,
                 args,
             } => {
-                let resp = match self.registry.get_plugin(&platform) {
+                let canonical = resolve_platform_alias(&platform);
+                let resp = match self.registry.get_plugin(canonical) {
                     Some(plugin) => match plugin.call_custom_tool(&tool_name, args).await {
                         Ok(value) => NodeMessage::CustomToolResult {
                             request_id,
@@ -521,4 +553,29 @@ impl NodeRuntime {
             }
         }
     }
+}
+
+fn load_wechat_mp_env_config() -> Option<WechatMpOfficialConfig> {
+    let app_id = std::env::var("WECHAT_MP_APP_ID")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let app_secret = std::env::var("WECHAT_MP_APP_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let access_token = std::env::var("WECHAT_MP_ACCESS_TOKEN")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if app_id.is_none() && app_secret.is_none() && access_token.is_none() {
+        return None;
+    }
+    let api_base_url = std::env::var("WECHAT_MP_API_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "https://api.weixin.qq.com".to_string());
+    Some(WechatMpOfficialConfig {
+        app_id,
+        app_secret,
+        access_token,
+        api_base_url,
+    })
 }

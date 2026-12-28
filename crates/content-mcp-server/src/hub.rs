@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
 use content_mcp_core::{
-    redact_sensitive, AuthSessionInfo, ContentPublishRequest, ContentPublishResult, CoreError,
-    CoreResult, NodeCapability, NodeMessage, NodeStatus, ServerMessage, NODE_PROTOCOL_VERSION,
+    redact_sensitive, resolve_platform_alias, AuthSessionInfo, ContentPublishRequest,
+    ContentPublishResult, CoreError, CoreResult, NodeCapability, NodeMessage, NodeStatus,
+    ServerMessage, NODE_PROTOCOL_VERSION,
 };
 use content_mcp_storage::Storage;
 use futures::{SinkExt, StreamExt};
@@ -80,25 +81,26 @@ impl NodeHub {
         platform: &str,
         requested_node_id: Option<&str>,
     ) -> CoreResult<String> {
+        let canonical = resolve_platform_alias(platform);
         let nodes = self.nodes.read().await;
         if let Some(id) = requested_node_id {
             let live = nodes.get(id).ok_or_else(|| {
                 CoreError::NodeUnavailable(format!("bound node '{id}' is currently offline"))
             })?;
-            if !live.capability.platforms.iter().any(|p| p == platform) {
+            if !live.capability.platforms.iter().any(|p| p == canonical) {
                 return Err(CoreError::Unsupported(format!(
-                    "node '{id}' does not support platform '{platform}'"
+                    "node '{id}' does not support platform '{canonical}'"
                 )));
             }
             return Ok(id.to_string());
         }
         nodes
             .iter()
-            .find(|(_, n)| n.capability.platforms.iter().any(|p| p == platform))
+            .find(|(_, n)| n.capability.platforms.iter().any(|p| p == canonical))
             .map(|(id, _)| id.clone())
             .ok_or_else(|| {
                 CoreError::NodeUnavailable(format!(
-                    "no online execution node supports platform '{platform}'"
+                    "no online execution node supports platform '{canonical}'"
                 ))
             })
     }

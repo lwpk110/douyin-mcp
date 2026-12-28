@@ -19,8 +19,8 @@ pub use plugin::{
     PlatformPlugin, PluginRegistry, TierExecutionOutcome, TierExecutor,
 };
 pub use protocol::{
-    legacy_tool_aliases, resolve_legacy_tool_alias, LegacyToolAlias, NodeMessage, ServerMessage,
-    NODE_PROTOCOL_VERSION,
+    legacy_tool_aliases, resolve_legacy_tool_alias, resolve_platform_alias, LegacyToolAlias,
+    NodeMessage, ServerMessage, NODE_PROTOCOL_VERSION,
 };
 pub use security::{
     ensure_private_dir, hash_api_key, redact_sensitive, write_private_file, SecretCipher,

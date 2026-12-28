@@ -1,14 +1,115 @@
-# douyin-mcp
+# content-mcp (`douyin-mcp`)
 
 [English](README.md) | 简体中文
 
-面向抖音官方 CLI（`douyin-open-cli 1.0.12+`）的 Rust 联邦式 Model Context Protocol（MCP）工作区，将**本地 stdio 官方桥接服务**（`douyin-mcp-local`）与**远程 VPS 增值 Streamable HTTP 服务端**（`douyin-mcp-cloud`）协同组合。
+多平台 **Content Platform MCP + Web-to-MCP** Rust 工作区（ADR-0002），包含**控制面 MCP 服务端**（`content-mcp-server`）、**反向 WebSocket 执行节点**（`content-mcp-node`）、**五大内置平台插件**、**声明式 YAML/JSON 热加载引擎**、**Web-to-MCP 录制提炼器**、**外部 MCP 插件挂载**，以及完全兼容旧版的 **`douyin-mcp-local`** 入口。
 
 > **使用指南与实战手册**：查看完整客户端接入配置与六大抖音实战操作场景，请参阅 [`docs/USAGE_GUIDE.zh-CN.md`](docs/USAGE_GUIDE.zh-CN.md)（[English](docs/USAGE_GUIDE.md)）。
 
 ---
 
-## 联邦式架构
+## Content Platform MCP + Web-to-MCP 总体架构（Phase 1–3）
+
+```text
++---------------------------------------------------------------------------------+
+| MCP 客户端（Claude Desktop / Cursor / Cherry Studio / 自主 Agent）               |
++----------------------------------------+----------------------------------------+
+                                         | Streamable HTTP / SSE (Bearer API Key)
+                                         | 或 stdio (--stdio)
+                                         v
++---------------------------------------------------------------------------------+
+| content-mcp-server（控制面 + 反向 WS 节点中心 + SQLite 持久化）                 |
+|  - 统一工具：platform_list、plugin_list、node_list、account_auth_{start,status}、 |
+|    content_publish{,_status,_resume,_cancel}、兼容别名 douyin_*                  |
+|  - Web-to-MCP 工具：recorder_session_{start,stop}、recorder_export_template、    |
+|    plugin_declarative_{validate,register,reload}                                |
+|  - 账号-节点亲和性路由、幂等键去重、单账号串行锁                                   |
++----------------------------------------+----------------------------------------+
+                                         ^ 主动出站反向 WebSocket (/ws/node)
+                                         |
++---------------------------------------------------------------------------------+
+| content-mcp-node（执行节点 — 0700 独立 Profile 与 AES-256-GCM 凭据加密）         |
+|  - 五大内置插件：douyin、xiaohongshu (xhs)、baijiahao (bjh)、                     |
+|    wechat_mp (mp)、wechat_channels (channels/sph)                               |
+|  - 三层执行模型：L1 官方 API -> L2 网络协议层 -> L3 CDP DOM 兜底                  |
+|  - 合规硬边界：验证码/短信/风控拦截一律挂起转人工（NeedsIntervention），严禁绕过   |
+|  - 扩展机制：声明式 YAML/JSON 热加载 + 外部 MCP 插件（stdio / Streamable HTTP）    |
++---------------------------------------------------------------------------------+
+```
+
+### 五大内置平台支持矩阵
+
+| 平台 | ID（别名） | 视频 | 图文 | 长文 | 发布模式 | 执行通道 |
+| :--- | :--- | :---: | :---: | :---: | :--- | :--- |
+| **抖音** | `douyin` (`dy`) | ✅ | ✅（声明） | — | `publish_now` | L1（只读）→ L3 CDP DOM |
+| **小红书** | `xiaohongshu` (`xhs`) | ✅ | ✅ | — | `publish_now`、`draft`、`scheduled` | L2 协议 → L3 CDP DOM |
+| **百家号** | `baijiahao` (`bjh`) | ✅ | ✅ | ✅（MD/HTML） | `publish_now`、`draft`、`scheduled` | L2 协议 → L3 CDP DOM |
+| **微信公众号** | `wechat_mp` (`mp`) | — | ✅ | ✅（微信排版 HTML） | `publish_now`、`draft`、`scheduled` | L1 OpenAPI → L2 协议 → L3 CDP DOM |
+| **微信视频号** | `wechat_channels` (`channels`, `sph`) | ✅ | ✅ | — | `publish_now`、`draft`、`scheduled` | L2 协议 → L3 CDP DOM |
+
+### 核心 Crate 结构（Phase 1–3）
+
+| Crate | 职责 |
+| :--- | :--- |
+| `content-mcp-core` | 统一领域模型（`ContentKind`、`PublishMode`、`ExecutionTier`）、`PlatformPlugin`、`TierExecutor`、`PluginRegistry`、`MediaCache`、`SecretCipher`（AES-256-GCM）、`resolve_platform_alias`。 |
+| `content-mcp-storage` | SQLite 持久化（租户、API Key、节点、账号亲和、认证会话、发布任务）。 |
+| `content-mcp-server` | 控制面 MCP 服务端（Streamable HTTP/SSE + stdio）与反向 WS `NodeHub`。 |
+| `content-mcp-node` | 执行节点，默认注册全部 5 个内置插件，支持声明式热加载与外部 MCP 插件挂载。 |
+| `content-mcp-plugin-douyin` | 抖音内置插件（适配 `douyin-mcp-browser`）。 |
+| `content-mcp-plugin-xiaohongshu` | 小红书（`xhs`）插件：L2 协议优先 + L3 DOM 兜底 + `0700` Profile + 风控挂起恢复。 |
+| `content-mcp-plugin-baijiahao` | 百家号（`bjh`）插件：支持长文 Markdown/HTML 规范化与内嵌图片上传、L2/L3 降级。 |
+| `content-mcp-plugin-wechat` | 同一 crate 暴露 `WechatMpPlugin`（`mp`，L1 官方 OpenAPI + L2/L3 自动降级）与 `WechatChannelsPlugin`（`channels`/`sph`）。 |
+| `content-mcp-declarative` | 声明式 YAML/JSON 插件热加载引擎（L2 协议 + L3 DOM 兜底）。 |
+| `content-mcp-recorder` | Web-to-MCP 录制、HAR/CDP 导入、模板提炼与静态/干跑校验。 |
+| `content-mcp-external-plugin` | 跨语言外部 MCP 插件挂载（`stdio` 与 Streamable HTTP）。 |
+| `douyin-mcp-common` / `browser` / `cloud` / `local` | 原有抖音官方 CLI 桥接、浏览器发布引擎与云端增值服务（100% 向后兼容）。 |
+
+### 构建与启动（控制面 + 执行节点 + 兼容入口）
+
+> 提示：工作区 MSRV 为 Rust `1.88+`（若系统默认工具链较低，请使用 `cargo +1.93.0`）。
+
+```bash
+# 构建整个工作区
+cargo build --workspace
+
+# 1. 启动控制面（Streamable HTTP /mcp + 反向 WS /ws/node）
+cargo run -p content-mcp-server -- \
+  --bind 127.0.0.1:8080 \
+  --db-path ./content-mcp.db \
+  --node-token dev-node-token \
+  --bootstrap-tenant default \
+  --bootstrap-api-key sk-demo-key \
+  --declarative-dir ./examples/plugins
+
+# 2. 启动执行节点（主动连接 /ws/node，自动加载五大内置平台插件）
+cargo run -p content-mcp-node -- \
+  --server-url ws://127.0.0.1:8080/ws/node \
+  --node-id local-node-1 \
+  --token dev-node-token
+
+# 可选：为微信公众号启用 L1 官方 OpenAPI 通道
+WECHAT_MP_APP_ID=wx_xxx WECHAT_MP_APP_SECRET=sec_xxx \
+  cargo run -p content-mcp-node -- --server-url ws://127.0.0.1:8080/ws/node --token dev-node-token
+
+# 3. 原有抖音本地兼容入口（持续可用）
+cargo run -p douyin-mcp-local -- --profile default
+```
+
+### Web-to-MCP 快速上手（录制 → 提炼 → 验证 → 热加载）
+
+```text
+1. recorder_session_start({ "target_url": "https://cms.example.com" })
+2. recorder_session_stop({ "session_id": "...", "har_json": "..." })
+3. recorder_export_template({ "session_id": "...", "plugin_id": "my_cms", "display_name": "My CMS", "format": "yaml" })
+4. plugin_declarative_validate({ "manifest": "<yaml>", "sample_input": { "title": "Hello" } })
+5. plugin_declarative_register({ "manifest": "<yaml>", "persist": true })
+```
+
+完整声明式插件示例见 [`examples/plugins/generic-cms.yaml`](examples/plugins/generic-cms.yaml)；外部 MCP 插件可通过 `--external-plugins-config <file.yaml>` 在 `content-mcp-server` 或 `content-mcp-node` 中挂载。
+
+---
+
+## 原有联邦式架构（`douyin-mcp-local` + `douyin-mcp-cloud`）
 
 ```text
 +-----------------------------------------------------------------------------------+

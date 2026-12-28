@@ -17,6 +17,9 @@ content-mcp-core = { workspace = true }
 content-mcp-declarative = { workspace = true }
 content-mcp-external-plugin = { workspace = true }
 content-mcp-plugin-douyin = { workspace = true }
+content-mcp-plugin-xiaohongshu = { workspace = true }
+content-mcp-plugin-baijiahao = { workspace = true }
+content-mcp-plugin-wechat = { workspace = true }
 directories = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
