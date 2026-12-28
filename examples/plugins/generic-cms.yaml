@@ -1,0 +1,168 @@
+id: generic-cms
+display_name: Generic Internal CMS
+version: "1.0.0"
+base_url: https://cms.example.internal
+supported_content_kinds:
+  - article
+  - image_text
+supports_draft: true
+supports_schedule: false
+
+session_headers:
+  - name: cookie
+    header_name: Cookie
+    required: true
+    description: Authenticated CMS session cookie captured during login.
+  - name: x-csrf-token
+    header_name: X-CSRF-Token
+    required: true
+    description: CSRF protection token captured from active browser session.
+
+auth_probe:
+  url: /api/v1/auth/me
+  method: GET
+  expected_status: 200
+  json_assert_pointer: /authenticated
+  json_assert_equals: true
+  login_url_patterns:
+    - /login
+    - /sso/signin
+  headers:
+    Cookie: "{{session.header.cookie}}"
+
+actions:
+  publish:
+    description: Create and publish an article via L2 protocol replay, with L3 DOM fallback.
+    steps:
+      - id: create_article
+        method: POST
+        url: /api/v1/articles
+        headers:
+          Cookie: "{{session.header.cookie}}"
+          X-CSRF-Token: "{{session.header.x-csrf-token}}"
+        body:
+          type: json
+          value:
+            title: "{{input.title}}"
+            content: "{{input.description}}"
+            tags: "{{input.hashtags}}"
+            status: published
+        expected_statuses: [200, 201]
+        extract:
+          article_id: $.data.id
+          article_url: $.data.url
+    dom_fallback:
+      - op: goto
+        url: https://cms.example.internal/editor/new
+      - op: detect_captcha_or_risk
+        selectors:
+          - .captcha-modal
+          - .geetest_panel
+        keywords:
+          - 验证码
+          - captcha
+          - 人机验证
+      - op: wait_selector
+        selector: input[name="title"]
+        timeout_ms: 10000
+      - op: fill
+        selector: input[name="title"]
+        value: "{{input.title}}"
+      - op: fill
+        selector: textarea[name="content"]
+        value: "{{input.description}}"
+      - op: click
+        selector: button[type="submit"]
+      - op: extract_text
+        selector: .publish-result-id
+        save_as: article_id
+    output_mapping:
+      remote_item_id: "{{steps.create_article.article_id}}"
+      remote_url: "{{steps.create_article.article_url}}"
+
+  status:
+    description: Query article publication status by ID.
+    steps:
+      - id: get_article
+        method: GET
+        url: /api/v1/articles/{{input.article_id}}
+        headers:
+          Cookie: "{{session.header.cookie}}"
+        expected_statuses: [200]
+        extract:
+          status: $.data.status
+          article_url: $.data.url
+
+  auth_check:
+    description: Verify active session against /api/v1/auth/me.
+    steps:
+      - id: me
+        method: GET
+        url: /api/v1/auth/me
+        headers:
+          Cookie: "{{session.header.cookie}}"
+        expected_statuses: [200]
+        extract:
+          authenticated: $.authenticated
+          user: $.user.name
+
+custom_tools:
+  - name: generic_cms__publish_article
+    description: Publish a new article directly to the Generic Internal CMS.
+    read_only: false
+    input_schema:
+      type: object
+      properties:
+        title:
+          type: string
+          description: Article title
+        content:
+          type: string
+          description: Article body content (Markdown or HTML)
+        category:
+          type: string
+          description: Target CMS category slug
+      required:
+        - title
+        - content
+    steps:
+      - id: create
+        method: POST
+        url: /api/v1/articles
+        headers:
+          Cookie: "{{session.header.cookie}}"
+          X-CSRF-Token: "{{session.header.x-csrf-token}}"
+        body:
+          type: json
+          value:
+            title: "{{input.title}}"
+            content: "{{input.content}}"
+            category: "{{input.category}}"
+        expected_statuses: [200, 201]
+        extract:
+          article_id: $.data.id
+          article_url: $.data.url
+    output_mapping:
+      remote_item_id: "{{steps.create.article_id}}"
+      remote_url: "{{steps.create.article_url}}"
+
+  - name: generic_cms__list_articles
+    description: List recent articles from the Generic Internal CMS.
+    read_only: true
+    input_schema:
+      type: object
+      properties:
+        limit:
+          type: integer
+          description: Maximum number of articles to return
+    steps:
+      - id: list
+        method: GET
+        url: /api/v1/articles
+        query:
+          limit: "{{input.limit}}"
+        headers:
+          Cookie: "{{session.header.cookie}}"
+        expected_statuses: [200]
+        extract:
+          total: $.total

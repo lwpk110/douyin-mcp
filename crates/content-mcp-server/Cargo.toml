@@ -16,6 +16,9 @@ axum = { workspace = true, features = ["ws"] }
 chrono = { workspace = true }
 clap = { workspace = true }
 content-mcp-core = { workspace = true }
+content-mcp-declarative = { workspace = true }
+content-mcp-external-plugin = { workspace = true }
+content-mcp-recorder = { workspace = true }
 content-mcp-storage = { workspace = true }
 futures = { workspace = true }
 http = { workspace = true }

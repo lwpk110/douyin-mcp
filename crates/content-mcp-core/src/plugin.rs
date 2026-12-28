@@ -290,11 +290,25 @@ impl PluginRegistry {
             .inner
             .write()
             .map_err(|_| CoreError::Internal("plugin registry poisoned".to_string()))?;
+        // Remove stale tool routes owned by this platform before registering updated routes.
+        inner.tool_routes.retain(|_, owner| owner != &id);
         for tool in &desc.tools {
             inner.tool_routes.insert(tool.name.clone(), id.clone());
         }
         inner.builtin.insert(id, plugin);
         Ok(())
+    }
+
+    pub fn unregister_plugin(&self, platform: &str) -> CoreResult<bool> {
+        let mut inner = self
+            .inner
+            .write()
+            .map_err(|_| CoreError::Internal("plugin registry poisoned".to_string()))?;
+        let removed = inner.builtin.remove(platform).is_some();
+        if removed {
+            inner.tool_routes.retain(|_, owner| owner != platform);
+        }
+        Ok(removed)
     }
 
     pub fn register_declarative_pack(&self, manifest: DeclarativePackManifest) -> CoreResult<()> {
@@ -334,6 +348,14 @@ impl PluginRegistry {
             .read()
             .ok()
             .and_then(|g| g.builtin.get(platform).cloned())
+    }
+
+    pub fn list_plugin_ids(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .ok()
+            .map(|g| g.builtin.keys().cloned().collect())
+            .unwrap_or_default()
     }
 
     pub fn list_descriptors(&self) -> Vec<PlatformDescriptor> {

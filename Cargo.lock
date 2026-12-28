@@ -481,12 +481,58 @@ dependencies = [
 ]
 
 [[package]]
+name = "content-mcp-declarative"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "content-mcp-core",
+ "futures",
+ "hex",
+ "reqwest",
+ "rustls",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "content-mcp-external-plugin"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "chrono",
+ "content-mcp-core",
+ "reqwest",
+ "rustls",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "content-mcp-node"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
  "content-mcp-core",
+ "content-mcp-declarative",
+ "content-mcp-external-plugin",
  "content-mcp-plugin-douyin",
  "directories",
  "futures",
@@ -515,6 +561,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "content-mcp-recorder"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "content-mcp-core",
+ "content-mcp-declarative",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "content-mcp-server"
 version = "0.1.0"
 dependencies = [
@@ -524,8 +588,11 @@ dependencies = [
  "chrono",
  "clap",
  "content-mcp-core",
+ "content-mcp-declarative",
+ "content-mcp-external-plugin",
  "content-mcp-node",
  "content-mcp-plugin-douyin",
+ "content-mcp-recorder",
  "content-mcp-storage",
  "douyin-mcp-browser",
  "futures",

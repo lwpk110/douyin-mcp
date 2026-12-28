@@ -4,7 +4,9 @@ pub mod hub;
 pub mod mcp;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     body::Body,
@@ -16,6 +18,8 @@ use axum::{
     Json, Router,
 };
 use content_mcp_core::PluginRegistry;
+use content_mcp_declarative::PluginHotReloader;
+use content_mcp_external_plugin::ExternalPluginManager;
 use content_mcp_storage::Storage;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
@@ -25,6 +29,14 @@ use tokio_util::sync::CancellationToken;
 
 pub use hub::NodeHub;
 pub use mcp::{ContentMcpServer, ControlPlaneState};
+
+/// Optional Phase 2 runtime extensions for the control-plane server.
+#[derive(Debug, Clone, Default)]
+pub struct ControlPlaneOptions {
+    pub declarative_dir: Option<PathBuf>,
+    pub external_plugins_config: Option<PathBuf>,
+    pub reload_interval: Option<Duration>,
+}
 
 /// Handle to a running HTTP/WS control-plane server.
 pub struct ServerHandle {
@@ -39,6 +51,7 @@ pub struct ServerHandle {
 impl ServerHandle {
     pub async fn shutdown(self) {
         self.cancel.cancel();
+        self.state.external_manager.shutdown_all().await;
         let _ = self.join.await;
     }
 }
@@ -51,16 +64,66 @@ pub async fn spawn_control_plane(
     node_token: String,
     default_tenant_id: String,
 ) -> anyhow::Result<ServerHandle> {
+    spawn_control_plane_with_options(
+        bind,
+        storage,
+        registry,
+        node_token,
+        default_tenant_id,
+        ControlPlaneOptions::default(),
+    )
+    .await
+}
+
+/// Build and bind the control-plane server with Phase 2 declarative hot-reload
+/// and external MCP plugin mounting enabled.
+pub async fn spawn_control_plane_with_options(
+    bind: &str,
+    storage: Arc<dyn Storage>,
+    registry: PluginRegistry,
+    node_token: String,
+    default_tenant_id: String,
+    options: ControlPlaneOptions,
+) -> anyhow::Result<ServerHandle> {
     let hub = NodeHub::new(Arc::clone(&storage));
-    let state = Arc::new(ControlPlaneState {
+    let cancel = CancellationToken::new();
+
+    let declarative_reloader = options.declarative_dir.map(|dir| {
+        let reloader = PluginHotReloader::new(dir, registry.clone());
+        if let Err(e) = reloader.reload_now() {
+            tracing::warn!(error = %e, "initial declarative plugin load reported error");
+        }
+        reloader
+    });
+
+    if let Some(ref reloader) = declarative_reloader {
+        if let Some(interval) = options.reload_interval {
+            let watcher = reloader.clone();
+            let watch_cancel = cancel.child_token();
+            tokio::spawn(async move {
+                watcher.watch_until_cancelled(interval, watch_cancel).await;
+            });
+        }
+    }
+
+    let external_manager = ExternalPluginManager::new();
+    if let Some(ref ext_cfg) = options.external_plugins_config {
+        match external_manager.mount_from_file(ext_cfg, &registry).await {
+            Ok(ids) => tracing::info!(plugins = ?ids, "mounted external MCP plugins"),
+            Err(e) => tracing::warn!(error = %e, "failed mounting external MCP plugins"),
+        }
+    }
+
+    let state = Arc::new(ControlPlaneState::with_extensions(
         storage,
         hub,
         registry,
         node_token,
         default_tenant_id,
-    });
+        declarative_reloader,
+        external_manager,
+    ));
 
-    let cancel = CancellationToken::new();
     let mcp_state = Arc::clone(&state);
     let session_manager = Arc::new(LocalSessionManager::default());
     let mcp_service = StreamableHttpService::new(

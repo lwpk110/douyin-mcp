@@ -8,6 +8,9 @@ members = [
     "crates/content-mcp-core",
     "crates/content-mcp-storage",
     "crates/content-mcp-plugin-douyin",
+    "crates/content-mcp-declarative",
+    "crates/content-mcp-recorder",
+    "crates/content-mcp-external-plugin",
     "crates/content-mcp-node",
     "crates/content-mcp-server",
 ]
@@ -25,6 +28,9 @@ douyin-mcp-browser = { path = "crates/douyin-mcp-browser" }
 content-mcp-core = { path = "crates/content-mcp-core" }
 content-mcp-storage = { path = "crates/content-mcp-storage" }
 content-mcp-plugin-douyin = { path = "crates/content-mcp-plugin-douyin" }
+content-mcp-declarative = { path = "crates/content-mcp-declarative" }
+content-mcp-recorder = { path = "crates/content-mcp-recorder" }
+content-mcp-external-plugin = { path = "crates/content-mcp-external-plugin" }
 content-mcp-node = { path = "crates/content-mcp-node" }
 content-mcp-server = { path = "crates/content-mcp-server" }
 aes-gcm = "0.10"

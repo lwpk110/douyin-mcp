@@ -1,10 +1,16 @@
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, RwLock};
 
 use axum::http::request::Parts;
 use chrono::Utc;
 use content_mcp_core::{
     resolve_legacy_tool_alias, ContentKind, ContentPublishRequest, ExecutionTier, MediaRef,
-    PluginRegistry, PublishMode, PublishTaskRecord, PublishTaskStatus,
+    PluginRegistry, PublishMode, PublishTaskRecord, PublishTaskStatus, ToolDescriptor,
+};
+use content_mcp_declarative::{DeclarativePlugin, DeclarativePluginManifest, PluginHotReloader};
+use content_mcp_external_plugin::ExternalPluginManager;
+use content_mcp_recorder::{
+    DeclarativeVerifier, NetworkRecorder, RecorderSession, RefineOptions, Refiner,
 };
 use content_mcp_storage::{Storage, TenantRecord};
 use rmcp::{
@@ -23,6 +29,13 @@ use uuid::Uuid;
 
 use crate::hub::NodeHub;
 
+/// Active or stopped Web-to-MCP recorder entry held by the control plane.
+#[derive(Clone)]
+pub enum RecorderSlot {
+    Active(NetworkRecorder),
+    Stopped(RecorderSession),
+}
+
 /// Shared control-plane state passed into HTTP middleware and MCP handlers.
 #[derive(Clone)]
 pub struct ControlPlaneState {
@@ -31,6 +44,81 @@ pub struct ControlPlaneState {
     pub registry: PluginRegistry,
     pub node_token: String,
     pub default_tenant_id: String,
+    pub declarative_reloader: Option<PluginHotReloader>,
+    pub external_manager: ExternalPluginManager,
+    pub recorders: Arc<RwLock<BTreeMap<String, RecorderSlot>>>,
+}
+
+impl ControlPlaneState {
+    pub fn with_extensions(
+        storage: Arc<dyn Storage>,
+        hub: NodeHub,
+        registry: PluginRegistry,
+        node_token: String,
+        default_tenant_id: String,
+        declarative_reloader: Option<PluginHotReloader>,
+        external_manager: ExternalPluginManager,
+    ) -> Self {
+        Self {
+            storage,
+            hub,
+            registry,
+            node_token,
+            default_tenant_id,
+            declarative_reloader,
+            external_manager,
+            recorders: Arc::new(RwLock::new(BTreeMap::new())),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct RecorderSessionStartParams {
+    pub target_url: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct RecorderSessionStopParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub har_json: Option<String>,
+    #[serde(default)]
+    pub cdp_events: Vec<Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct RecorderExportTemplateParams {
+    pub session_id: String,
+    pub plugin_id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub custom_tool_name: Option<String>,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct DeclarativeValidateParams {
+    pub manifest: String,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub sample_input: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize, JsonSchema)]
+pub struct DeclarativeRegisterParams {
+    pub manifest: String,
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default = "default_true")]
+    pub persist: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, Serialize, JsonSchema)]
@@ -556,6 +644,268 @@ impl ContentMcpServer {
             Err(e) => Ok(Self::json_err("cancel_failed", e.to_string())),
         }
     }
+
+    #[tool(
+        name = "plugin_list",
+        description = "List all unified plugins (built-in Rust, declarative YAML/JSON, external MCP) and dynamic tools across control plane and connected nodes.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn plugin_list(&self) -> Result<CallToolResult, McpError> {
+        let local_plugins = self.state.registry.list_descriptors();
+        let node_tools = self.state.hub.list_node_tools().await;
+        let mut all_tools = self.state.registry.list_all_tools();
+        let mut seen: BTreeSet<String> = all_tools.iter().map(|t| t.name.clone()).collect();
+        for t in node_tools {
+            if seen.insert(t.name.clone()) {
+                all_tools.push(t);
+            }
+        }
+        Self::json_ok(&json!({
+            "plugins": local_plugins,
+            "tools": all_tools,
+            "declarative_dir": self.state.declarative_reloader.as_ref().map(|r| r.dir().to_string_lossy().to_string()),
+        }))
+    }
+
+    #[tool(
+        name = "recorder_session_start",
+        description = "Start a Web-to-MCP network recording session targeting a web site URL.",
+        annotations(read_only_hint = false, open_world_hint = false)
+    )]
+    async fn recorder_session_start(
+        &self,
+        Parameters(params): Parameters<RecorderSessionStartParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let recorder = match params.session_id {
+            Some(id) => NetworkRecorder::start_with_id(id, params.target_url.clone()),
+            None => NetworkRecorder::start(params.target_url.clone()),
+        };
+        let session_id = recorder.session_id().to_string();
+        if let Ok(mut guard) = self.state.recorders.write() {
+            guard.insert(session_id.clone(), RecorderSlot::Active(recorder));
+        }
+        Self::json_ok(&json!({
+            "session_id": session_id,
+            "target_url": params.target_url,
+            "status": "recording",
+        }))
+    }
+
+    #[tool(
+        name = "recorder_session_stop",
+        description = "Stop a Web-to-MCP recording session, optionally ingesting HAR 1.2 JSON or CDP Network events.",
+        annotations(read_only_hint = false, open_world_hint = false)
+    )]
+    async fn recorder_session_stop(
+        &self,
+        Parameters(params): Parameters<RecorderSessionStopParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let slot = self
+            .state
+            .recorders
+            .write()
+            .ok()
+            .and_then(|mut g| g.remove(&params.session_id));
+        let Some(slot) = slot else {
+            return Ok(Self::json_err(
+                "recorder_session_not_found",
+                format!("recorder session '{}' not found", params.session_id),
+            ));
+        };
+        let session = match slot {
+            RecorderSlot::Active(mut rec) => {
+                for ev in &params.cdp_events {
+                    rec.ingest_cdp_event(ev);
+                }
+                if let Some(har) = params.har_json.as_deref() {
+                    if let Err(e) = rec.import_har(har) {
+                        return Ok(Self::json_err("invalid_har", e.to_string()));
+                    }
+                }
+                rec.stop()
+            }
+            RecorderSlot::Stopped(s) => s,
+        };
+        let summary = json!({
+            "session_id": session.session_id,
+            "status": "stopped",
+            "exchange_count": session.exchanges.len(),
+            "session_headers": session.session_headers,
+        });
+        if let Ok(mut guard) = self.state.recorders.write() {
+            guard.insert(params.session_id, RecorderSlot::Stopped(session));
+        }
+        Self::json_ok(&summary)
+    }
+
+    #[tool(
+        name = "recorder_export_template",
+        description = "Refine a stopped Web-to-MCP recording session into an editable declarative YAML/JSON plugin manifest.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn recorder_export_template(
+        &self,
+        Parameters(params): Parameters<RecorderExportTemplateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let session = self
+            .state
+            .recorders
+            .read()
+            .ok()
+            .and_then(|g| g.get(&params.session_id).cloned());
+        let Some(slot) = session else {
+            return Ok(Self::json_err(
+                "recorder_session_not_found",
+                format!("recorder session '{}' not found", params.session_id),
+            ));
+        };
+        let snap = match slot {
+            RecorderSlot::Active(r) => r.snapshot(),
+            RecorderSlot::Stopped(s) => s,
+        };
+        let mut opts = RefineOptions::new(params.plugin_id, params.display_name);
+        opts.custom_tool_name = params.custom_tool_name;
+        let manifest = Refiner::refine(&snap, opts);
+        let report = DeclarativeVerifier::validate_static(&manifest, &snap.captured_secret_values);
+        let format = params.format.as_deref().unwrap_or("yaml");
+        let rendered = if format.eq_ignore_ascii_case("json") {
+            manifest.to_json_pretty()
+        } else {
+            manifest.to_yaml()
+        };
+        let Ok(template) = rendered else {
+            return Ok(Self::json_err(
+                "serialize_failed",
+                "failed to serialize refined manifest",
+            ));
+        };
+        Self::json_ok(&json!({
+            "plugin_id": manifest.id,
+            "format": format,
+            "valid": report.valid,
+            "errors": report.errors,
+            "warnings": report.warnings,
+            "template": template,
+        }))
+    }
+
+    #[tool(
+        name = "plugin_declarative_validate",
+        description = "Validate a declarative YAML/JSON plugin manifest for schema, template variables, secret leakage, and optional dry-run rendering.",
+        annotations(read_only_hint = true, open_world_hint = false)
+    )]
+    async fn plugin_declarative_validate(
+        &self,
+        Parameters(params): Parameters<DeclarativeValidateParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let manifest = match DeclarativePluginManifest::from_str_auto(
+            &params.manifest,
+            params.format.as_deref(),
+        ) {
+            Ok(m) => m,
+            Err(e) => return Ok(Self::json_err("invalid_manifest", e.to_string())),
+        };
+        let forbidden = BTreeSet::new();
+        let report = match &params.sample_input {
+            Some(sample) => {
+                DeclarativeVerifier::validate_with_dry_run(&manifest, sample, &forbidden)
+            }
+            None => DeclarativeVerifier::validate_static(&manifest, &forbidden),
+        };
+        Self::json_ok(&report)
+    }
+
+    #[tool(
+        name = "plugin_declarative_register",
+        description = "Validate, optionally persist to the declarative plugin directory, and hot-register a YAML/JSON plugin manifest into the live control plane.",
+        annotations(read_only_hint = false, open_world_hint = false)
+    )]
+    async fn plugin_declarative_register(
+        &self,
+        Parameters(params): Parameters<DeclarativeRegisterParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let manifest = match DeclarativePluginManifest::from_str_auto(
+            &params.manifest,
+            params.format.as_deref(),
+        ) {
+            Ok(m) => m,
+            Err(e) => return Ok(Self::json_err("invalid_manifest", e.to_string())),
+        };
+        let forbidden = BTreeSet::new();
+        let report = DeclarativeVerifier::validate_static(&manifest, &forbidden);
+        if !report.valid {
+            return Ok(Self::json_err(
+                "validation_failed",
+                report.errors.join("; "),
+            ));
+        }
+
+        let plugin_id = manifest.id.clone();
+        let tool_names: Vec<String> = manifest
+            .custom_tools
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        let saved_path = if params.persist {
+            if let Some(ref reloader) = self.state.declarative_reloader {
+                match DeclarativeVerifier::save_and_register(&manifest, reloader, &forbidden) {
+                    Ok(p) => Some(p.to_string_lossy().to_string()),
+                    Err(e) => return Ok(Self::json_err("register_failed", e.to_string())),
+                }
+            } else {
+                if let Err(e) = self
+                    .state
+                    .registry
+                    .register_plugin(Arc::new(DeclarativePlugin::new(manifest)))
+                {
+                    return Ok(Self::json_err("register_failed", e.to_string()));
+                }
+                None
+            }
+        } else {
+            if let Err(e) = self
+                .state
+                .registry
+                .register_plugin(Arc::new(DeclarativePlugin::new(manifest)))
+            {
+                return Ok(Self::json_err("register_failed", e.to_string()));
+            }
+            None
+        };
+
+        Self::json_ok(&json!({
+            "registered": true,
+            "plugin_id": plugin_id,
+            "tools": tool_names,
+            "saved_path": saved_path,
+        }))
+    }
+
+    #[tool(
+        name = "plugin_declarative_reload",
+        description = "Trigger an immediate hot reload of the configured declarative plugin directory.",
+        annotations(read_only_hint = false, open_world_hint = false)
+    )]
+    async fn plugin_declarative_reload(&self) -> Result<CallToolResult, McpError> {
+        let Some(ref reloader) = self.state.declarative_reloader else {
+            return Ok(Self::json_err(
+                "declarative_dir_not_configured",
+                "no declarative plugin directory configured on control plane",
+            ));
+        };
+        match reloader.reload_now() {
+            Ok(report) => Self::json_ok(&report),
+            Err(e) => Ok(Self::json_err("reload_failed", e.to_string())),
+        }
+    }
+}
+
+fn descriptor_to_mcp_tool(desc: ToolDescriptor) -> Tool {
+    let schema = match desc.input_schema {
+        Value::Object(map) => Arc::new(map),
+        _ => Arc::new(serde_json::Map::new()),
+    };
+    Tool::new(desc.name, desc.description, schema)
 }
 
 impl ServerHandler for ContentMcpServer {
@@ -566,7 +916,7 @@ impl ServerHandler for ContentMcpServer {
                 env!("CARGO_PKG_VERSION"),
             ))
             .with_instructions(
-                "Multi-platform Content Platform MCP & Web-to-MCP control plane supporting unified publishing, async auth sessions, reverse-WS execution nodes, dynamic plugin tools, and legacy douyin_* aliases.",
+                "Multi-platform Content Platform MCP & Web-to-MCP control plane supporting unified publishing, async auth sessions, reverse-WS execution nodes, dynamic declarative & external plugin tools, Web-to-MCP recording, and legacy douyin_* aliases.",
             )
     }
 
@@ -575,7 +925,20 @@ impl ServerHandler for ContentMcpServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(self.tool_router.list_all()))
+        let mut tools = self.tool_router.list_all();
+        let mut seen: BTreeSet<String> = tools.iter().map(|t| t.name.to_string()).collect();
+
+        for desc in self.state.registry.list_all_tools() {
+            if seen.insert(desc.name.clone()) {
+                tools.push(descriptor_to_mcp_tool(desc));
+            }
+        }
+        for desc in self.state.hub.list_node_tools().await {
+            if seen.insert(desc.name.clone()) {
+                tools.push(descriptor_to_mcp_tool(desc));
+            }
+        }
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -598,10 +961,21 @@ impl ServerHandler for ContentMcpServer {
             return self.tool_router.call(ctx).await;
         }
 
-        // Dynamic plugin custom tool routing through connected execution nodes.
         let tool_name = request.name.to_string();
+        let args = Value::Object(request.arguments.unwrap_or_default());
+
+        // Local registry plugin tool routing (declarative packs, external MCP plugins, built-in).
+        if let Some(platform) = self.state.registry.find_platform_for_tool(&tool_name) {
+            if let Some(plugin) = self.state.registry.get_plugin(&platform) {
+                return match plugin.call_custom_tool(&tool_name, args).await {
+                    Ok(val) => Self::json_ok(&val).map(Into::into),
+                    Err(e) => Ok(Self::json_err("custom_tool_failed", e.to_string()).into()),
+                };
+            }
+        }
+
+        // Dynamic plugin custom tool routing through connected execution nodes.
         if let Some((node_id, platform)) = self.state.hub.find_node_for_tool(&tool_name).await {
-            let args = Value::Object(request.arguments.unwrap_or_default());
             return match self
                 .state
                 .hub
@@ -623,6 +997,14 @@ impl ServerHandler for ContentMcpServer {
         if let Some(alias) = resolve_legacy_tool_alias(name) {
             return self.tool_router.get(alias.target_tool).cloned();
         }
-        self.tool_router.get(name).cloned()
+        if let Some(t) = self.tool_router.get(name) {
+            return Some(t.clone());
+        }
+        self.state
+            .registry
+            .list_all_tools()
+            .into_iter()
+            .find(|t| t.name == name)
+            .map(descriptor_to_mcp_tool)
     }
 }

@@ -219,7 +219,14 @@ pub fn redact_sensitive(input: &str) -> String {
             let key_lower = key.trim().to_ascii_lowercase();
             if matches!(
                 key_lower.as_str(),
-                "cookie" | "set-cookie" | "authorization" | "proxy-authorization" | "x-api-key"
+                "cookie"
+                    | "set-cookie"
+                    | "authorization"
+                    | "proxy-authorization"
+                    | "x-api-key"
+                    | "x-csrf-token"
+                    | "x-xsrf-token"
+                    | "x-auth-token"
             ) {
                 let suffix = if line.ends_with('\n') { "\n" } else { "" };
                 out.push_str(key);

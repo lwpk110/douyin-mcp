@@ -1,0 +1,23 @@
+[package]
+name = "content-mcp-recorder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Generic Web-to-MCP Record-Refine-Verify engine producing declarative plugin manifests (ADR-0002 Phase 2)"
+
+[dependencies]
+chrono = { workspace = true }
+content-mcp-core = { workspace = true }
+content-mcp-declarative = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+url = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+axum = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

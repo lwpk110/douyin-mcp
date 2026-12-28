@@ -119,6 +119,15 @@ impl NodeHub {
         None
     }
 
+    /// Collect dynamic tool descriptors advertised by all online execution nodes.
+    pub async fn list_node_tools(&self) -> Vec<content_mcp_core::ToolDescriptor> {
+        let nodes = self.nodes.read().await;
+        nodes
+            .values()
+            .flat_map(|live| live.capability.custom_tools.iter().cloned())
+            .collect()
+    }
+
     pub async fn dispatch_auth_start(
         &self,
         node_id: &str,
