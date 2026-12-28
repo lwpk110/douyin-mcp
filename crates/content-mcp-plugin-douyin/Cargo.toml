@@ -1,0 +1,20 @@
+[package]
+name = "content-mcp-plugin-douyin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Douyin built-in PlatformPlugin adapter backed by douyin-mcp-browser (ADR-0002)"
+
+[dependencies]
+async-trait = { workspace = true }
+chrono = { workspace = true }
+content-mcp-core = { workspace = true }
+douyin-mcp-browser = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
